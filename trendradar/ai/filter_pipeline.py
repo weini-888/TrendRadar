@@ -6,7 +6,13 @@ AI 筛选流水线
 标签管理 → 待分类新闻收集 → 批量 AI 分类 → 结果保存 → 报告数据转换
 """
 
+import json
+import os
+import sqlite3
+from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
+from zoneinfo import ZoneInfo
 
 from trendradar.ai.filter import AIFilter, AIFilterResult
 from trendradar.utils.time import (
@@ -60,6 +66,235 @@ class AIFilterPipeline:
                 except (ValueError, TypeError):
                     pass
         return result
+
+    def _get_output_dir(self) -> Path:
+        data_dir = getattr(self.storage, "data_dir", None)
+        if data_dir:
+            return Path(data_dir)
+        return Path("output")
+
+    def _get_last_report_cursor(self, now_dt: datetime, output_dir: Path) -> str:
+        """获取上一次正式报告的时间戳 (YYYY-MM-DD HH:MM，本地时区)"""
+        cursor_file = output_dir / ".last_report_cursor.json"
+        if cursor_file.exists():
+            try:
+                data = json.loads(cursor_file.read_text(encoding="utf-8"))
+                last_ts = str(data.get("last_report_time", "")).strip()
+                if last_ts:
+                    return last_ts
+            except Exception:
+                pass
+
+        # 回退：从昨天和今天的 news 库 period_executions 表读取最近一次 push 时间
+        tz = ZoneInfo(self._timezone)
+        utc = ZoneInfo("UTC")
+        latest_local_ts: Optional[str] = None
+        for delta_days in (1, 0):
+            date_str = (now_dt - timedelta(days=delta_days)).strftime("%Y-%m-%d")
+            news_db = output_dir / "news" / f"{date_str}.db"
+            if not news_db.exists():
+                continue
+            try:
+                conn = sqlite3.connect(str(news_db))
+                row = conn.execute(
+                    "SELECT MAX(executed_at) FROM period_executions WHERE action = 'push'"
+                ).fetchone()
+                conn.close()
+                if row and row[0]:
+                    raw_ts = str(row[0]).strip()[:19]
+                    dt_utc = datetime.strptime(raw_ts, "%Y-%m-%d %H:%M:%S").replace(tzinfo=utc)
+                    local_str = dt_utc.astimezone(tz).strftime("%Y-%m-%d %H:%M")
+                    if latest_local_ts is None or local_str > latest_local_ts:
+                        latest_local_ts = local_str
+            except Exception:
+                pass
+
+        if latest_local_ts:
+            return latest_local_ts
+
+        # 首次运行无历史推送记录时，默认回溯 12 小时
+        return (now_dt - timedelta(hours=12)).strftime("%Y-%m-%d %H:%M")
+
+    def _get_interval_ai_filter_results(self, effective_interests_file: str) -> Optional[List[Dict]]:
+        """跨自然日查询 [since_ts, now_ts] 区间内的所有 active AI 筛选结果"""
+        output_dir = self._get_output_dir()
+        now_dt = self.get_time()
+        now_str = now_dt.strftime("%Y-%m-%d %H:%M")
+        since_str = self._get_last_report_cursor(now_dt, output_dir)
+
+        today_str = now_dt.strftime("%Y-%m-%d")
+        yesterday_str = (now_dt - timedelta(days=1)).strftime("%Y-%m-%d")
+        target_dates = [yesterday_str, today_str] if since_str[:10] <= yesterday_str else [today_str]
+
+        print(f"[AI筛选] 跨库区间增量查询: {since_str} ~ {now_str} (覆盖日期: {', '.join(target_dates)})")
+
+        merged_results: List[Dict] = []
+        hotlist_interval_total = 0
+        rss_interval_total = 0
+        found_any_db = False
+
+        for date_str in target_dates:
+            news_db = output_dir / "news" / f"{date_str}.db"
+            if not news_db.exists():
+                continue
+            found_any_db = True
+
+            try:
+                conn = sqlite3.connect(str(news_db))
+                conn.row_factory = sqlite3.Row
+
+                # 统计该库落入时间窗口的原始热榜条目总数
+                for row in conn.execute("SELECT first_crawl_time FROM news_items"):
+                    fct = (row["first_crawl_time"] or "").replace("-", ":")
+                    if fct and since_str < f"{date_str} {fct}" <= now_str:
+                        hotlist_interval_total += 1
+
+                # 查询热榜 AI 筛选命中记录
+                hot_rows = conn.execute(
+                    """
+                    SELECT
+                        r.news_item_id,
+                        r.relevance_score,
+                        t.tag,
+                        t.description AS tag_description,
+                        t.priority AS tag_priority,
+                        n.title,
+                        n.platform_id AS source_id,
+                        COALESCE(p.name, n.platform_id) AS source_name,
+                        n.rank,
+                        n.url,
+                        n.mobile_url,
+                        n.first_crawl_time,
+                        n.last_crawl_time,
+                        n.crawl_count
+                    FROM ai_filter_results r
+                    JOIN ai_filter_tags t ON r.tag_id = t.id
+                    JOIN news_items n ON r.news_item_id = n.id
+                    LEFT JOIN platforms p ON n.platform_id = p.id
+                    WHERE r.source_type = 'hotlist'
+                      AND r.status = 'active'
+                      AND t.status = 'active'
+                      AND t.interests_file = ?
+                    """,
+                    (effective_interests_file,),
+                ).fetchall()
+
+                # 读取排名轨迹
+                rank_map: Dict[int, List[int]] = {}
+                for rh in conn.execute("SELECT news_item_id, rank FROM rank_history ORDER BY id ASC"):
+                    rank_map.setdefault(rh["news_item_id"], []).append(rh["rank"])
+
+                for row in hot_rows:
+                    fct_raw = row["first_crawl_time"] or ""
+                    fct_norm = fct_raw.replace("-", ":")
+                    if not fct_norm or not (since_str < f"{date_str} {fct_norm}" <= now_str):
+                        continue
+                    nid = row["news_item_id"]
+                    ranks = rank_map.get(nid) or ([row["rank"]] if row["rank"] else [])
+                    first_disp = fct_raw if date_str == today_str else f"{date_str[5:]} {fct_raw}"
+                    last_raw = row["last_crawl_time"] or fct_raw
+                    last_disp = last_raw if date_str == today_str else f"{date_str[5:]} {last_raw}"
+                    merged_results.append({
+                        "tag": row["tag"],
+                        "tag_description": row["tag_description"],
+                        "tag_priority": row["tag_priority"],
+                        "title": row["title"],
+                        "source_id": row["source_id"],
+                        "source_name": row["source_name"],
+                        "url": row["url"],
+                        "mobile_url": row["mobile_url"],
+                        "rank": row["rank"],
+                        "ranks": ranks,
+                        "first_time": first_disp,
+                        "last_time": last_disp,
+                        "count": row["crawl_count"] or 1,
+                        "relevance_score": row["relevance_score"],
+                        "source_type": "hotlist",
+                    })
+
+                # 查询 RSS AI 筛选命中记录（关联同日 rss.db）
+                rss_db = output_dir / "rss" / f"{date_str}.db"
+                if self._rss_enabled and rss_db.exists():
+                    rconn = sqlite3.connect(str(rss_db))
+                    rconn.row_factory = sqlite3.Row
+
+                    rss_map: Dict[int, sqlite3.Row] = {}
+                    for rrow in rconn.execute(
+                        """
+                        SELECT
+                            i.id,
+                            i.title,
+                            i.feed_id,
+                            COALESCE(f.name, i.feed_id) AS feed_name,
+                            i.url,
+                            i.published_at,
+                            i.first_crawl_time,
+                            i.last_crawl_time,
+                            i.crawl_count
+                        FROM rss_items i
+                        LEFT JOIN rss_feeds f ON i.feed_id = f.id
+                        """
+                    ):
+                        fct = (rrow["first_crawl_time"] or "").replace("-", ":")
+                        if fct and since_str < f"{date_str} {fct}" <= now_str:
+                            rss_interval_total += 1
+                            rss_map[rrow["id"]] = rrow
+                    rconn.close()
+
+                    if rss_map:
+                        rss_filter_rows = conn.execute(
+                            """
+                            SELECT
+                                r.news_item_id,
+                                r.relevance_score,
+                                t.tag,
+                                t.description AS tag_description,
+                                t.priority AS tag_priority
+                            FROM ai_filter_results r
+                            JOIN ai_filter_tags t ON r.tag_id = t.id
+                            WHERE r.source_type = 'rss'
+                              AND r.status = 'active'
+                              AND t.status = 'active'
+                              AND t.interests_file = ?
+                            """,
+                            (effective_interests_file,),
+                        ).fetchall()
+
+                        for frow in rss_filter_rows:
+                            item_row = rss_map.get(frow["news_item_id"])
+                            if not item_row:
+                                continue
+                            pub_or_crawl = item_row["published_at"] or f"{date_str}T{item_row['first_crawl_time']}:00"
+                            merged_results.append({
+                                "tag": frow["tag"],
+                                "tag_description": frow["tag_description"],
+                                "tag_priority": frow["tag_priority"],
+                                "title": item_row["title"],
+                                "source_id": item_row["feed_id"],
+                                "source_name": item_row["feed_name"],
+                                "url": item_row["url"],
+                                "mobile_url": "",
+                                "rank": 0,
+                                "ranks": [],
+                                "first_time": pub_or_crawl,
+                                "last_time": item_row["last_crawl_time"] or "",
+                                "count": item_row["crawl_count"] or 1,
+                                "relevance_score": frow["relevance_score"],
+                                "source_type": "rss",
+                            })
+
+                conn.close()
+            except Exception as e:
+                print(f"[AI筛选] 读取 {date_str} 区间数据库出错: {e}")
+
+        if not found_any_db:
+            return None
+
+        os.environ["TRENDRADAR_INTERVAL_HOTLIST_TOTAL"] = str(hotlist_interval_total)
+        os.environ["TRENDRADAR_INTERVAL_RSS_TOTAL"] = str(rss_interval_total)
+        os.environ["TRENDRADAR_INTERVAL_QUERY_ACTIVE"] = "1"
+        print(f"[AI筛选] 区间汇总完成: 命中候选 {len(merged_results)} 条 (区间原始热榜 {hotlist_interval_total} 条, RSS {rss_interval_total} 条)")
+        return merged_results
 
     def run(self, interests_file: Optional[str] = None) -> Optional[AIFilterResult]:
         """
@@ -154,8 +389,13 @@ class AIFilterPipeline:
         # 7. 结束批量模式
         self.storage.end_batch()
 
-        # 8. 查询并组装返回结果
-        all_results = self.storage.get_active_ai_filter_results(interests_file=effective_interests_file)
+        # 8. 查询并组装返回结果（incremental 模式下跨库按上次报告时间戳区间汇总）
+        os.environ["TRENDRADAR_INTERVAL_QUERY_ACTIVE"] = "0"
+        all_results = None
+        if os.environ.get("TRENDRADAR_ACTIVE_REPORT_MODE") == "incremental":
+            all_results = self._get_interval_ai_filter_results(effective_interests_file)
+        if all_results is None:
+            all_results = self.storage.get_active_ai_filter_results(interests_file=effective_interests_file)
 
         if self._debug:
             print(f"[AI筛选][DEBUG] === 最终汇总 ===")
@@ -410,7 +650,7 @@ class AIFilterPipeline:
                 tag_priority_map[tag_name] = idx
 
         tag_groups: Dict[str, Dict] = {}
-        seen_titles: Dict[str, set] = {}
+        seen_items: Dict[str, Dict[str, Dict]] = {}
 
         for r in raw_results:
             tag_name = r["tag"]
@@ -427,27 +667,38 @@ class AIFilterPipeline:
                     "count": 0,
                     "items": [],
                 }
-                seen_titles[tag_name] = set()
+                seen_items[tag_name] = {}
 
             title = r["title"]
-            if title in seen_titles[tag_name]:
+            if title in seen_items[tag_name]:
+                # 跨日合并同一标题的排名轨迹、出现次数与最高相关度分
+                existing = seen_items[tag_name][title]
+                if r.get("last_time"):
+                    existing["last_time"] = r["last_time"]
+                for rk in r.get("ranks", []):
+                    if rk not in existing["ranks"]:
+                        existing["ranks"].append(rk)
+                existing["count"] = existing.get("count", 1) + r.get("count", 1)
+                if r.get("relevance_score", 0) > existing.get("relevance_score", 0):
+                    existing["relevance_score"] = r["relevance_score"]
                 continue
-            seen_titles[tag_name].add(title)
 
-            tag_groups[tag_name]["items"].append({
+            entry = {
                 "title": title,
                 "source_id": r.get("source_id", ""),
                 "source_name": r.get("source_name", ""),
                 "url": r.get("url", ""),
                 "mobile_url": r.get("mobile_url", ""),
                 "rank": r.get("rank", 0),
-                "ranks": r.get("ranks", []),
+                "ranks": list(r.get("ranks", [])),
                 "first_time": r.get("first_time", ""),
                 "last_time": r.get("last_time", ""),
                 "count": r.get("count", 1),
                 "relevance_score": r.get("relevance_score", 0),
                 "source_type": r.get("source_type", "hotlist"),
-            })
+            }
+            seen_items[tag_name][title] = entry
+            tag_groups[tag_name]["items"].append(entry)
             tag_groups[tag_name]["count"] += 1
 
         if self._priority_sort_enabled:
@@ -487,6 +738,10 @@ class AIFilterPipeline:
         rss_stats = []
         rss_new_stats = []
         min_score = self._filter_config.get("MIN_SCORE", 0)
+        interval_active = (
+            mode == "incremental"
+            and os.environ.get("TRENDRADAR_INTERVAL_QUERY_ACTIVE") == "1"
+        )
 
         latest_time = None
         if mode == "current":
@@ -541,7 +796,9 @@ class AIFilterPipeline:
                     else:
                         time_display = ""
 
-                if source_type == "rss":
+                if interval_active:
+                    is_new = True
+                elif source_type == "rss":
                     is_new = False
                     if rss_new_urls:
                         item_url = item.get("url", "")
