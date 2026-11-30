@@ -798,9 +798,6 @@ class NewsAnalyzer:
 
         if should_generate_html:
             
-        # HTML生成（如果启用）— 使用翻译后的数据
-        html_file = None
-        if self.ctx.config["STORAGE"]["FORMATS"]["HTML"]:
             display_regions = self.ctx.config.get("DISPLAY", {}).get("REGIONS", {})
             html_standalone = standalone_data if display_regions.get("STANDALONE", False) else None
             html_ai = ai_result if display_regions.get("AI_ANALYSIS", True) else None
