@@ -7,6 +7,7 @@ TrendRadar 主程序
 """
 
 import argparse
+import json
 import os
 import webbrowser
 from pathlib import Path
@@ -684,6 +685,7 @@ class NewsAnalyzer:
         if self.filter_method == "ai" and (data_source or rss_items):
             # === AI 筛选策略 ===
             print("[筛选] 使用 AI 智能筛选策略")
+            os.environ["TRENDRADAR_ACTIVE_REPORT_MODE"] = mode
             ai_filter_result = self.ctx.run_ai_filter(interests_file=self.interests_file)
 
             if ai_filter_result and ai_filter_result.success:
@@ -694,9 +696,15 @@ class NewsAnalyzer:
                     new_titles=new_titles, rss_new_urls=rss_new_urls,
                 )
                 total_titles = sum(len(titles) for titles in data_source.values())
+                if os.environ.get("TRENDRADAR_INTERVAL_QUERY_ACTIVE") == "1":
+                    interval_hot = int(os.environ.get("TRENDRADAR_INTERVAL_HOTLIST_TOTAL", "0") or 0)
+                    interval_rss = int(os.environ.get("TRENDRADAR_INTERVAL_RSS_TOTAL", "0") or 0)
+                    if interval_hot > 0:
+                        total_titles = interval_hot
+                    if interval_rss > 0:
+                        self._rss_total_count = interval_rss
 
-                # AI 筛选成功：无条件用 AI 结果替换 RSS 主区与新增区（与热榜 stats 一致，
-                # 不因 AI 命中为空而回退到关键词结果）
+                # AI 筛选成功：无条件用 AI 结果替换 RSS 主区与新增区
                 rss_items = ai_rss_stats
                 rss_new_items = ai_rss_new_stats
             else:
@@ -769,8 +777,6 @@ class NewsAnalyzer:
                     display_regions=display_regions,
                 )
 
-            # 热榜 report_data 翻译回调：HTML 在 prepare_report_data 过滤之后调用，
-            # 仅翻译热榜（skip_rss/skip_standalone 跳过已在上游翻译的 RSS/独立区），网页版热榜展示译文
             def translate_report_func(rd, _d=dispatcher, _r=display_regions):
                 translated_rd, _, _, _ = _d.translate_content(
                     report_data=rd, display_regions=_r,
@@ -783,6 +789,15 @@ class NewsAnalyzer:
         self._search_matched_count = sum(stat.get("count", 0) for stat in search_items) if search_items else 0
         self._search_new_count = sum(stat.get("count", 0) for stat in search_new_items) if search_new_items else 0
 
+        # HTML生成（静默采集时段跳过渲染，只保留正式报告）
+        html_file = None
+        should_generate_html = self.ctx.config["STORAGE"]["FORMATS"]["HTML"]
+        if schedule is not None and not schedule.analyze and not schedule.push:
+            should_generate_html = False
+            print("[HTML] 调度器: 静默采集时段，跳过生成静态 HTML 报告")
+
+        if should_generate_html:
+            
         # HTML生成（如果启用）— 使用翻译后的数据
         html_file = None
         if self.ctx.config["STORAGE"]["FORMATS"]["HTML"]:
@@ -1916,9 +1931,10 @@ class NewsAnalyzer:
             print(f"最新报告已更新: output/html/latest/{self.report_mode}.html")
 
         # 发送通知
+        pushed_ok = False
         if mode_strategy["should_send_notification"]:
-            # standalone_data/rss/search 已在分析流水线中翻译，直接复用
-            self._send_notification_if_needed(
+            # standalone_data/rss/search 已在分析流水线中翻译过，直接复用
+            pushed_ok = self._send_notification_if_needed(
                 stats,
                 mode_strategy["report_type"],
                 self.report_mode,
@@ -1935,6 +1951,28 @@ class NewsAnalyzer:
                 current_results=results,
                 schedule=schedule,
             )
+
+        # 正式报告时段完成后推进增量游标（静默期绝不更新游标）
+        if schedule is not None and (pushed_ok or (schedule.analyze and ai_result and ai_result.success)):
+            try:
+                cursor_path = Path("output") / ".last_report_cursor.json"
+                cursor_path.parent.mkdir(parents=True, exist_ok=True)
+                now_cursor = self.ctx.get_time().strftime("%Y-%m-%d %H:%M")
+                cursor_path.write_text(
+                    json.dumps(
+                        {
+                            "last_report_time": now_cursor,
+                            "period_key": schedule.period_key or "",
+                            "report_mode": self.report_mode,
+                        },
+                        ensure_ascii=False,
+                        indent=2,
+                    ),
+                    encoding="utf-8",
+                )
+                print(f"[游标] 已更新下次增量查询起点: {now_cursor}")
+            except Exception as e:
+                print(f"[游标] 更新区间游标失败: {e}")
 
         # 打开浏览器（仅在非容器环境）
         if self._should_open_browser() and html_file:
