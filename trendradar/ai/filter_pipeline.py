@@ -6,6 +6,7 @@ AI 筛选流水线
 标签管理 → 待分类新闻收集 → 批量 AI 分类 → 结果保存 → 报告数据转换
 """
 
+# [CUSTOM-INCREMENTAL] 引入跨库区间查询与游标解析所需标准库
 import json
 import os
 import sqlite3
@@ -67,6 +68,9 @@ class AIFilterPipeline:
                     pass
         return result
 
+    # =========================================================================
+    # [CUSTOM-INCREMENTAL] 开始：跨自然日增量游标读取与混合区间查询方法
+    # =========================================================================
     def _get_output_dir(self) -> Path:
         data_dir = getattr(self.storage, "data_dir", None)
         if data_dir:
@@ -116,7 +120,13 @@ class AIFilterPipeline:
         return (now_dt - timedelta(hours=12)).strftime("%Y-%m-%d %H:%M")
 
     def _get_interval_ai_filter_results(self, effective_interests_file: str) -> Optional[List[Dict]]:
-        """跨自然日查询 [since_ts, now_ts] 区间内的所有 active AI 筛选结果"""
+        """
+        跨自然日混合查询 AI 筛选结果：
+        1. 热榜：纳入 [since_str, now_str] 区间新增（is_interval_new=True）
+                 + 今天更早出现但最新一轮抓取仍在榜的老热榜（is_interval_new=False，保留走势）
+        2. RSS ：纳入 [since_str, now_str] 区间新增（is_interval_new=True，供顶部新增区与 AI 分析）
+                 + 今天全天其余已筛选条目（is_interval_new=False，供下方全天订阅回溯区）
+        """
         output_dir = self._get_output_dir()
         now_dt = self.get_time()
         now_str = now_dt.strftime("%Y-%m-%d %H:%M")
@@ -129,8 +139,8 @@ class AIFilterPipeline:
         print(f"[AI筛选] 跨库区间增量查询: {since_str} ~ {now_str} (覆盖日期: {', '.join(target_dates)})")
 
         merged_results: List[Dict] = []
-        hotlist_interval_total = 0
-        rss_interval_total = 0
+        hotlist_scope_total = 0
+        rss_scope_total = 0
         found_any_db = False
 
         for date_str in target_dates:
@@ -143,11 +153,21 @@ class AIFilterPipeline:
                 conn = sqlite3.connect(str(news_db))
                 conn.row_factory = sqlite3.Row
 
-                # 统计该库落入时间窗口的原始热榜条目总数
-                for row in conn.execute("SELECT first_crawl_time FROM news_items"):
+                # 获取今天最新一轮抓取时间（用于判定早间老热榜当前是否仍在榜）
+                latest_today_norm = ""
+                if date_str == today_str:
+                    max_row = conn.execute("SELECT MAX(last_crawl_time) AS max_t FROM news_items").fetchone()
+                    if max_row and max_row["max_t"]:
+                        latest_today_norm = str(max_row["max_t"]).replace("-", ":")
+
+                # 统计纳入本次报告范围的原始热榜条目总数
+                for row in conn.execute("SELECT first_crawl_time, last_crawl_time FROM news_items"):
                     fct = (row["first_crawl_time"] or "").replace("-", ":")
-                    if fct and since_str < f"{date_str} {fct}" <= now_str:
-                        hotlist_interval_total += 1
+                    lct = (row["last_crawl_time"] or "").replace("-", ":")
+                    in_interval = bool(fct and since_str < f"{date_str} {fct}" <= now_str)
+                    still_on_board = bool(date_str == today_str and latest_today_norm and lct == latest_today_norm)
+                    if in_interval or still_on_board:
+                        hotlist_scope_total += 1
 
                 # 查询热榜 AI 筛选命中记录
                 hot_rows = conn.execute(
@@ -187,13 +207,20 @@ class AIFilterPipeline:
                 for row in hot_rows:
                     fct_raw = row["first_crawl_time"] or ""
                     fct_norm = fct_raw.replace("-", ":")
-                    if not fct_norm or not (since_str < f"{date_str} {fct_norm}" <= now_str):
+                    lct_raw = row["last_crawl_time"] or fct_raw
+                    lct_norm = lct_raw.replace("-", ":")
+
+                    in_interval = bool(fct_norm and since_str < f"{date_str} {fct_norm}" <= now_str)
+                    still_on_board = bool(date_str == today_str and latest_today_norm and lct_norm == latest_today_norm)
+
+                    # 既非本区间新增、当前也已下榜的旧热榜不再展示
+                    if not in_interval and not still_on_board:
                         continue
+
                     nid = row["news_item_id"]
                     ranks = rank_map.get(nid) or ([row["rank"]] if row["rank"] else [])
                     first_disp = fct_raw if date_str == today_str else f"{date_str[5:]} {fct_raw}"
-                    last_raw = row["last_crawl_time"] or fct_raw
-                    last_disp = last_raw if date_str == today_str else f"{date_str[5:]} {last_raw}"
+                    last_disp = lct_raw if date_str == today_str else f"{date_str[5:]} {lct_raw}"
                     merged_results.append({
                         "tag": row["tag"],
                         "tag_description": row["tag_description"],
@@ -210,6 +237,7 @@ class AIFilterPipeline:
                         "count": row["crawl_count"] or 1,
                         "relevance_score": row["relevance_score"],
                         "source_type": "hotlist",
+                        "is_interval_new": in_interval,
                     })
 
                 # 查询 RSS AI 筛选命中记录（关联同日 rss.db）
@@ -219,6 +247,7 @@ class AIFilterPipeline:
                     rconn.row_factory = sqlite3.Row
 
                     rss_map: Dict[int, sqlite3.Row] = {}
+                    rss_new_flag_map: Dict[int, bool] = {}
                     for rrow in rconn.execute(
                         """
                         SELECT
@@ -236,9 +265,12 @@ class AIFilterPipeline:
                         """
                     ):
                         fct = (rrow["first_crawl_time"] or "").replace("-", ":")
-                        if fct and since_str < f"{date_str} {fct}" <= now_str:
-                            rss_interval_total += 1
+                        in_interval = bool(fct and since_str < f"{date_str} {fct}" <= now_str)
+                        # 昨天库仅取跨日区间新增；今天库取全天条目（区间内标 NEW，早间老消息供全天回溯）
+                        if in_interval or date_str == today_str:
+                            rss_scope_total += 1
                             rss_map[rrow["id"]] = rrow
+                            rss_new_flag_map[rrow["id"]] = in_interval
                     rconn.close()
 
                     if rss_map:
@@ -261,7 +293,8 @@ class AIFilterPipeline:
                         ).fetchall()
 
                         for frow in rss_filter_rows:
-                            item_row = rss_map.get(frow["news_item_id"])
+                            iid = frow["news_item_id"]
+                            item_row = rss_map.get(iid)
                             if not item_row:
                                 continue
                             pub_or_crawl = item_row["published_at"] or f"{date_str}T{item_row['first_crawl_time']}:00"
@@ -281,6 +314,7 @@ class AIFilterPipeline:
                                 "count": item_row["crawl_count"] or 1,
                                 "relevance_score": frow["relevance_score"],
                                 "source_type": "rss",
+                                "is_interval_new": rss_new_flag_map.get(iid, False),
                             })
 
                 conn.close()
@@ -290,11 +324,15 @@ class AIFilterPipeline:
         if not found_any_db:
             return None
 
-        os.environ["TRENDRADAR_INTERVAL_HOTLIST_TOTAL"] = str(hotlist_interval_total)
-        os.environ["TRENDRADAR_INTERVAL_RSS_TOTAL"] = str(rss_interval_total)
+        os.environ["TRENDRADAR_INTERVAL_HOTLIST_TOTAL"] = str(hotlist_scope_total)
+        os.environ["TRENDRADAR_INTERVAL_RSS_TOTAL"] = str(rss_scope_total)
         os.environ["TRENDRADAR_INTERVAL_QUERY_ACTIVE"] = "1"
-        print(f"[AI筛选] 区间汇总完成: 命中候选 {len(merged_results)} 条 (区间原始热榜 {hotlist_interval_total} 条, RSS {rss_interval_total} 条)")
+        new_cnt = sum(1 for x in merged_results if x.get("is_interval_new"))
+        print(f"[AI筛选] 区间混合汇总完成: 总候选 {len(merged_results)} 条 (本时段新增 {new_cnt} 条; 范围原始热榜 {hotlist_scope_total} 条, RSS {rss_scope_total} 条)")
         return merged_results
+    # =========================================================================
+    # [CUSTOM-INCREMENTAL] 结束
+    # =========================================================================
 
     def run(self, interests_file: Optional[str] = None) -> Optional[AIFilterResult]:
         """
@@ -389,7 +427,8 @@ class AIFilterPipeline:
         # 7. 结束批量模式
         self.storage.end_batch()
 
-        # 8. 查询并组装返回结果（incremental 模式下跨库按上次报告时间戳区间汇总）
+        # 8. 查询并组装返回结果
+        # [CUSTOM-INCREMENTAL] incremental 报告窗口下启用跨库区间混合查询，其余时段走原版查询
         os.environ["TRENDRADAR_INTERVAL_QUERY_ACTIVE"] = "0"
         all_results = None
         if os.environ.get("TRENDRADAR_ACTIVE_REPORT_MODE") == "incremental":
@@ -650,6 +689,7 @@ class AIFilterPipeline:
                 tag_priority_map[tag_name] = idx
 
         tag_groups: Dict[str, Dict] = {}
+        # [CUSTOM-INCREMENTAL] 使用字典按标题去重并支持跨日合并排名轨迹与 is_interval_new 标记
         seen_items: Dict[str, Dict[str, Dict]] = {}
 
         for r in raw_results:
@@ -671,7 +711,7 @@ class AIFilterPipeline:
 
             title = r["title"]
             if title in seen_items[tag_name]:
-                # 跨日合并同一标题的排名轨迹、出现次数与最高相关度分
+                # [CUSTOM-INCREMENTAL] 跨日合并同一标题的排名轨迹、出现次数、最高分与新增标记
                 existing = seen_items[tag_name][title]
                 if r.get("last_time"):
                     existing["last_time"] = r["last_time"]
@@ -681,6 +721,8 @@ class AIFilterPipeline:
                 existing["count"] = existing.get("count", 1) + r.get("count", 1)
                 if r.get("relevance_score", 0) > existing.get("relevance_score", 0):
                     existing["relevance_score"] = r["relevance_score"]
+                if r.get("is_interval_new"):
+                    existing["is_interval_new"] = True
                 continue
 
             entry = {
@@ -696,6 +738,7 @@ class AIFilterPipeline:
                 "count": r.get("count", 1),
                 "relevance_score": r.get("relevance_score", 0),
                 "source_type": r.get("source_type", "hotlist"),
+                "is_interval_new": bool(r.get("is_interval_new", False)),
             }
             seen_items[tag_name][title] = entry
             tag_groups[tag_name]["items"].append(entry)
@@ -738,6 +781,7 @@ class AIFilterPipeline:
         rss_stats = []
         rss_new_stats = []
         min_score = self._filter_config.get("MIN_SCORE", 0)
+        # [CUSTOM-INCREMENTAL] 判定当前是否启用跨库区间混合模式
         interval_active = (
             mode == "incremental"
             and os.environ.get("TRENDRADAR_INTERVAL_QUERY_ACTIVE") == "1"
@@ -796,8 +840,9 @@ class AIFilterPipeline:
                     else:
                         time_display = ""
 
+                # [CUSTOM-INCREMENTAL] 混合模式按 is_interval_new 精确区分本时段新增(NEW)与早间延续条目
                 if interval_active:
-                    is_new = True
+                    is_new = bool(item.get("is_interval_new", False))
                 elif source_type == "rss":
                     is_new = False
                     if rss_new_urls:
@@ -811,7 +856,8 @@ class AIFilterPipeline:
                         if item_source_id in new_titles:
                             is_new = item_title in new_titles[item_source_id]
 
-                if mode == "incremental" and not is_new:
+                # [CUSTOM-INCREMENTAL] 仅在原生单次增量模式下过滤非 NEW 条目；混合模式下保留延续在榜热榜与全天 RSS
+                if mode == "incremental" and not interval_active and not is_new:
                     continue
 
                 title_entry = {
@@ -833,6 +879,9 @@ class AIFilterPipeline:
                     hotlist_titles.append(title_entry)
 
             if hotlist_titles:
+                # [CUSTOM-INCREMENTAL] 混合模式下将本时段 NEW 热榜排在仍在榜老热榜前面
+                if interval_active:
+                    hotlist_titles.sort(key=lambda t: (0 if t.get("is_new") else 1))
                 if self._max_news > 0:
                     hotlist_titles = hotlist_titles[:self._max_news]
                 hotlist_stats.append({
@@ -843,15 +892,19 @@ class AIFilterPipeline:
                 })
 
             if rss_titles:
+                # [CUSTOM-INCREMENTAL] 先提取本时段新增(is_new=True)供顶部新增区与 AI 分析，再裁剪全天回溯区
+                new_rss_titles = [t for t in rss_titles if t.get("is_new")]
+                if interval_active:
+                    rss_titles.sort(key=lambda t: (0 if t.get("is_new") else 1))
                 if self._max_news > 0:
                     rss_titles = rss_titles[:self._max_news]
+                    new_rss_titles = new_rss_titles[:self._max_news]
                 rss_stats.append({
                     "word": tag_name,
                     "count": len(rss_titles),
                     "position": tag_data.get("position", 9999),
                     "titles": rss_titles,
                 })
-                new_rss_titles = [t for t in rss_titles if t.get("is_new")]
                 if new_rss_titles:
                     rss_new_stats.append({
                         "word": tag_name,
