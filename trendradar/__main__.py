@@ -7,6 +7,7 @@ TrendRadar 主程序
 """
 
 import argparse
+# [CUSTOM-INCREMENTAL] 引入 json 用于读写增量报告时间戳游标
 import json
 import os
 import webbrowser
@@ -685,6 +686,7 @@ class NewsAnalyzer:
         if self.filter_method == "ai" and (data_source or rss_items):
             # === AI 筛选策略 ===
             print("[筛选] 使用 AI 智能筛选策略")
+            # [CUSTOM-INCREMENTAL] 透传当前报告模式供 filter_pipeline 判断是否触发跨库区间查询
             os.environ["TRENDRADAR_ACTIVE_REPORT_MODE"] = mode
             ai_filter_result = self.ctx.run_ai_filter(interests_file=self.interests_file)
 
@@ -696,6 +698,7 @@ class NewsAnalyzer:
                     new_titles=new_titles, rss_new_urls=rss_new_urls,
                 )
                 total_titles = sum(len(titles) for titles in data_source.values())
+                # [CUSTOM-INCREMENTAL] 跨库查询激活时同步修正报告顶部的热榜与 RSS 原始分母统计
                 if os.environ.get("TRENDRADAR_INTERVAL_QUERY_ACTIVE") == "1":
                     interval_hot = int(os.environ.get("TRENDRADAR_INTERVAL_HOTLIST_TOTAL", "0") or 0)
                     interval_rss = int(os.environ.get("TRENDRADAR_INTERVAL_RSS_TOTAL", "0") or 0)
@@ -737,11 +740,15 @@ class NewsAnalyzer:
             )
 
         # AI 分析（如果启用，用于 HTML 报告；支持纯 RSS/纯联网搜索模式）
+        # [CUSTOM-INCREMENTAL] 跨库混合模式下，AI 分析仅读取纯区间新增 RSS（rss_new_items），隔离早间旧闻干扰
+        interval_active = os.environ.get("TRENDRADAR_INTERVAL_QUERY_ACTIVE") == "1"
+        ai_rss_input = rss_new_items if interval_active else rss_items
+
         ai_result = None
         ai_config = self.ctx.config.get("AI_ANALYSIS", {})
         has_ai_input = bool(
             stats
-            or (ai_config.get("INCLUDE_RSS", True) and rss_items)
+            or (ai_config.get("INCLUDE_RSS", True) and ai_rss_input)
             or (ai_config.get("INCLUDE_WEB_SEARCH", True) and search_items)
             or (ai_config.get("INCLUDE_STANDALONE", False) and standalone_data)
         )
@@ -750,16 +757,21 @@ class NewsAnalyzer:
             mode_strategy = self._get_mode_strategy()
             report_type = mode_strategy["report_type"]
             ai_result = self._run_ai_analysis(
-                stats, rss_items, mode, report_type, id_to_name,
+                stats, ai_rss_input, mode, report_type, id_to_name,
                 current_results=data_source, schedule=schedule,
                 standalone_data=standalone_data,
                 search_items=search_items,
             )
 
-        # 翻译 RSS、独立展示区与联网搜索内容（如果启用）— 在 HTML 生成前执行，确保网页版也能展示翻译内容
+        # [CUSTOM-INCREMENTAL] 判断当前是否为静默采集时段（既不做 AI 分析也不推送）
+        is_silent_collect = bool(schedule is not None and not schedule.analyze and not schedule.push)
+
+        # 翻译 RSS、独立展示区与联网搜索内容（仅在正式出报时段执行，静默采集时段跳过以节省 Token）
         trans_config = self.ctx.config.get("AI_TRANSLATION", {})
         translate_report_func = None  # 供 HTML 翻译热榜 report_data（在过滤之后翻译）
-        if trans_config.get("ENABLED", False):
+        if trans_config.get("ENABLED", False) and is_silent_collect:
+            print("[翻译] 调度器: 静默采集时段，跳过 AI 翻译以节省 Token")
+        elif trans_config.get("ENABLED", False):
             dispatcher = self.ctx.create_notification_dispatcher()
             display_regions = self.ctx.config.get("DISPLAY", {}).get("REGIONS", {})
             _, rss_items, rss_new_items, standalone_data = \
@@ -789,15 +801,14 @@ class NewsAnalyzer:
         self._search_matched_count = sum(stat.get("count", 0) for stat in search_items) if search_items else 0
         self._search_new_count = sum(stat.get("count", 0) for stat in search_new_items) if search_new_items else 0
 
-        # HTML生成（静默采集时段跳过渲染，只保留正式报告）
+        # [CUSTOM-INCREMENTAL] HTML生成（静默采集时段跳过渲染，只保留正式报告）
         html_file = None
         should_generate_html = self.ctx.config["STORAGE"]["FORMATS"]["HTML"]
-        if schedule is not None and not schedule.analyze and not schedule.push:
+        if is_silent_collect:
             should_generate_html = False
             print("[HTML] 调度器: 静默采集时段，跳过生成静态 HTML 报告")
 
         if should_generate_html:
-            
             display_regions = self.ctx.config.get("DISPLAY", {}).get("REGIONS", {})
             html_standalone = standalone_data if display_regions.get("STANDALONE", False) else None
             html_ai = ai_result if display_regions.get("AI_ANALYSIS", True) else None
@@ -903,8 +914,13 @@ class NewsAnalyzer:
             if ai_result is None:
                 ai_config = cfg.get("AI_ANALYSIS", {})
                 if ai_config.get("ENABLED", False):
+                    ai_rss_input = (
+                        rss_new_items
+                        if os.environ.get("TRENDRADAR_INTERVAL_QUERY_ACTIVE") == "1"
+                        else rss_items
+                    )
                     ai_result = self._run_ai_analysis(
-                        stats, rss_items, mode, report_type, id_to_name,
+                        stats, ai_rss_input, mode, report_type, id_to_name,
                         current_results=current_results, schedule=schedule,
                         standalone_data=standalone_data,
                         search_items=search_items,
@@ -1949,7 +1965,9 @@ class NewsAnalyzer:
                 schedule=schedule,
             )
 
-        # 正式报告时段完成后推进增量游标（静默期绝不更新游标）
+        # =====================================================================
+        # [CUSTOM-INCREMENTAL] 正式报告时段完成后推进增量游标（静默期绝不更新游标）
+        # =====================================================================
         if schedule is not None and (pushed_ok or (schedule.analyze and ai_result and ai_result.success)):
             try:
                 cursor_path = Path("output") / ".last_report_cursor.json"
