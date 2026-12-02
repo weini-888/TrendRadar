@@ -7,9 +7,10 @@ TrendRadar 主程序
 """
 
 import argparse
-# [CUSTOM-INCREMENTAL] 引入 json 用于读写增量报告时间戳游标
+# [CUSTOM-INCREMENTAL] 引入 json 与 re（用于增量游标读写及外文标题过滤）
 import json
 import os
+import re
 import webbrowser
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -203,6 +204,109 @@ class NewsAnalyzer:
                 new_titles and any(len(titles) > 0 for titles in new_titles.values())
             )
             return has_matched_news or has_new_news
+
+    # =========================================================================
+    # [CUSTOM-INCREMENTAL] 开始：仅翻译外文 RSS 标题并按原文精确字典回填
+    # =========================================================================
+    @staticmethod
+    def _needs_zh_translation(text: str, target_lang: str) -> bool:
+        """判断标题是否需要翻译（目标语言为中文时，已含 >=2 个汉字或无英文字母则跳过）"""
+        if not text or not text.strip():
+            return False
+        lang_norm = (target_lang or "").strip().lower()
+        if any(k in lang_norm for k in ("中文", "chinese", "zh")):
+            if len(re.findall(r"[\u4e00-\u9fff]", text)) >= 2:
+                return False
+            if not re.search(r"[A-Za-z]", text):
+                return False
+        return True
+
+    def _translate_rss_foreign_only(
+        self,
+        dispatcher,
+        rss_items: Optional[List[Dict]],
+        rss_new_items: Optional[List[Dict]],
+        standalone_data: Optional[Dict],
+        display_regions: Dict,
+        target_lang: str,
+    ) -> Tuple[Optional[List[Dict]], Optional[List[Dict]], Optional[Dict]]:
+        """
+        对 rss_items 和 rss_new_items 合并去重并过滤纯中文标题，仅将唯一外文标题发送给 AI 翻译，
+        返回后按 {原文: 译文} 字典精确回填，不依赖列表下标顺序，中文标题原位保留。
+        """
+        total_rss_entries = 0
+        unique_foreign: List[str] = []
+        seen_foreign = set()
+
+        for group_list in (rss_items, rss_new_items):
+            if not group_list:
+                continue
+            for group in group_list:
+                for entry in group.get("titles", []):
+                    total_rss_entries += 1
+                    orig = entry.get("title", "")
+                    if orig and orig not in seen_foreign and self._needs_zh_translation(orig, target_lang):
+                        seen_foreign.add(orig)
+                        unique_foreign.append(orig)
+
+        if not unique_foreign:
+            if total_rss_entries > 0:
+                print(f"[翻译] RSS 共 {total_rss_entries} 条均为中文，跳过 AI 翻译以节省 Token")
+            # 若独立展示区启用仍按原流程处理 standalone_data
+            if standalone_data and display_regions.get("STANDALONE", False):
+                _, _, _, standalone_data = dispatcher.translate_content(
+                    report_data={"stats": [], "new_titles": []},
+                    rss_items=None,
+                    rss_new_items=None,
+                    standalone_data=standalone_data,
+                    display_regions=display_regions,
+                )
+            return rss_items, rss_new_items, standalone_data
+
+        skipped_cnt = total_rss_entries - len(unique_foreign)
+        print(
+            f"[翻译] RSS 去重并跳过中文后：仅发送 {len(unique_foreign)} 条外文标题"
+            f"（已跳过 {skipped_cnt} 条中文/重复标题）"
+        )
+
+        # 构造精简外文包交由原版翻译器执行
+        fake_rss = [{
+            "word": "__foreign_rss__",
+            "count": len(unique_foreign),
+            "titles": [{"title": t} for t in unique_foreign],
+        }]
+        _, translated_fake_rss, _, standalone_data = dispatcher.translate_content(
+            report_data={"stats": [], "new_titles": []},
+            rss_items=fake_rss,
+            rss_new_items=None,
+            standalone_data=standalone_data,
+            display_regions=display_regions,
+        )
+
+        # 按精确原文键建立映射字典，绝不按包含中文的下标回填
+        trans_map: Dict[str, str] = {}
+        if translated_fake_rss and translated_fake_rss[0].get("titles"):
+            translated_entries = translated_fake_rss[0]["titles"]
+            if len(translated_entries) == len(unique_foreign):
+                for orig, item in zip(unique_foreign, translated_entries):
+                    new_t = item.get("title", "")
+                    if new_t and new_t != orig:
+                        trans_map[orig] = new_t
+
+        if trans_map:
+            for group_list in (rss_items, rss_new_items):
+                if not group_list:
+                    continue
+                for group in group_list:
+                    for entry in group.get("titles", []):
+                        orig = entry.get("title", "")
+                        if orig in trans_map:
+                            entry["title"] = trans_map[orig]
+
+        return rss_items, rss_new_items, standalone_data
+    # =========================================================================
+    # [CUSTOM-INCREMENTAL] 结束
+    # =========================================================================
 
     def _prepare_ai_analysis_data(
         self,
@@ -766,7 +870,7 @@ class NewsAnalyzer:
         # [CUSTOM-INCREMENTAL] 判断当前是否为静默采集时段（既不做 AI 分析也不推送）
         is_silent_collect = bool(schedule is not None and not schedule.analyze and not schedule.push)
 
-        # 翻译 RSS、独立展示区与联网搜索内容（仅在正式出报时段执行，静默采集时段跳过以节省 Token）
+        # 翻译 RSS、独立展示区与联网搜索内容（静默采集时段跳过；正式出报时段去重并跳过纯中文标题）
         trans_config = self.ctx.config.get("AI_TRANSLATION", {})
         translate_report_func = None  # 供 HTML 翻译热榜 report_data（在过滤之后翻译）
         if trans_config.get("ENABLED", False) and is_silent_collect:
@@ -774,14 +878,15 @@ class NewsAnalyzer:
         elif trans_config.get("ENABLED", False):
             dispatcher = self.ctx.create_notification_dispatcher()
             display_regions = self.ctx.config.get("DISPLAY", {}).get("REGIONS", {})
-            _, rss_items, rss_new_items, standalone_data = \
-                dispatcher.translate_content(
-                    report_data={"stats": [], "new_titles": []},
-                    rss_items=rss_items,
-                    rss_new_items=rss_new_items,
-                    standalone_data=standalone_data,
-                    display_regions=display_regions,
-                )
+            # [CUSTOM-INCREMENTAL] 仅将去重后的外文 RSS 标题发送给 AI，并按原文键精确回填
+            rss_items, rss_new_items, standalone_data = self._translate_rss_foreign_only(
+                dispatcher=dispatcher,
+                rss_items=rss_items,
+                rss_new_items=rss_new_items,
+                standalone_data=standalone_data,
+                display_regions=display_regions,
+                target_lang=trans_config.get("LANGUAGE", "中文"),
+            )
             if search_items or search_new_items:
                 search_items, search_new_items = dispatcher.translate_search_items(
                     search_items=search_items,
