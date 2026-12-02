@@ -6,13 +6,13 @@ AI 筛选流水线
 标签管理 → 待分类新闻收集 → 批量 AI 分类 → 结果保存 → 报告数据转换
 """
 
-# [CUSTOM-INCREMENTAL] 引入跨库区间查询与游标解析所需标准库
+# [CUSTOM-INCREMENTAL] 引入跨库区间查询、游标解析与跨日冷启动继承所需标准库
 import json
 import os
 import sqlite3
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
 from trendradar.ai.filter import AIFilter, AIFilterResult
@@ -69,13 +69,275 @@ class AIFilterPipeline:
         return result
 
     # =========================================================================
-    # [CUSTOM-INCREMENTAL] 开始：跨自然日增量游标读取与混合区间查询方法
+    # [CUSTOM-INCREMENTAL] 开始：跨日冷启动继承 + 跨自然日混合区间查询
     # =========================================================================
     def _get_output_dir(self) -> Path:
         data_dir = getattr(self.storage, "data_dir", None)
         if data_dir:
             return Path(data_dir)
         return Path("output")
+
+    def _inherit_yesterday_tags(self, effective_interests_file: str, current_hash: str) -> bool:
+        """
+        跨日冷启动标签继承：
+        若今天新库尚无标签，先检查昨天 news DB 是否存在且 prompt_hash 一致；
+        存在且一致则直接拷贝昨日 active 标签，否则返回 False 走原版全新提取流程。
+        """
+        output_dir = self._get_output_dir()
+        yesterday_str = (self.get_time() - timedelta(days=1)).strftime("%Y-%m-%d")
+        yesterday_db = output_dir / "news" / f"{yesterday_str}.db"
+        if not yesterday_db.exists():
+            return False
+
+        try:
+            conn = sqlite3.connect(str(yesterday_db))
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                """
+                SELECT tag, description, priority, prompt_hash
+                FROM ai_filter_tags
+                WHERE status = 'active' AND interests_file = ?
+                ORDER BY priority ASC, id ASC
+                """,
+                (effective_interests_file,),
+            ).fetchall()
+            conn.close()
+
+            if not rows:
+                return False
+            # 只要 ai_interests.txt 变更过（hash 不一致），放弃继承走正常更新流程
+            if any((r["prompt_hash"] or "") != current_hash for r in rows):
+                return False
+
+            tags_data = [
+                {
+                    "tag": r["tag"],
+                    "description": r["description"] or "",
+                    "priority": r["priority"],
+                }
+                for r in rows
+            ]
+            tags_data = _with_ordered_priorities(tags_data, start_priority=1)
+            if not tags_data:
+                return False
+
+            new_version = self.storage.get_latest_ai_filter_tag_version() + 1
+            saved = self.storage.save_ai_filter_tags(
+                tags_data, new_version, current_hash, interests_file=effective_interests_file
+            )
+            print(f"[AI筛选] 跨日冷启动：已从昨日库 ({yesterday_str}) 继承 {saved} 个标签（跳过 AI 标签提取）")
+            return saved > 0
+        except Exception as e:
+            print(f"[AI筛选] 尝试继承昨日标签失败，将回退全新提取: {e}")
+            return False
+
+    def _inherit_yesterday_classifications(
+        self,
+        pending_news: List[Dict],
+        pending_rss: List[Dict],
+        active_tags: List[Dict],
+        effective_interests_file: str,
+        current_hash: str,
+    ) -> Tuple[List[Dict], List[Dict]]:
+        """
+        跨日冷启动评分/状态继承：
+        若昨日库存在且兴趣 hash 一致，将今天待分析队列中昨日已处理过的标题直接复用昨日结果，
+        仅把真正未出现过的新标题留给 DeepSeek 分类。昨日库不存在则原样返回。
+        """
+        if not pending_news and not pending_rss:
+            return pending_news, pending_rss
+
+        output_dir = self._get_output_dir()
+        yesterday_str = (self.get_time() - timedelta(days=1)).strftime("%Y-%m-%d")
+        yesterday_news_db = output_dir / "news" / f"{yesterday_str}.db"
+        if not yesterday_news_db.exists():
+            return pending_news, pending_rss
+
+        today_tag_id_map = {t["tag"]: t["id"] for t in active_tags if t.get("tag")}
+        if not today_tag_id_map:
+            return pending_news, pending_rss
+
+        try:
+            conn = sqlite3.connect(str(yesterday_news_db))
+            conn.row_factory = sqlite3.Row
+
+            # 校验昨日库使用的兴趣描述 hash 与今天一致，不一致则不复用旧分
+            hash_row = conn.execute(
+                """
+                SELECT prompt_hash FROM ai_filter_tags
+                WHERE status = 'active' AND interests_file = ?
+                LIMIT 1
+                """,
+                (effective_interests_file,),
+            ).fetchone()
+            if not hash_row or (hash_row["prompt_hash"] or "") != current_hash:
+                conn.close()
+                return pending_news, pending_rss
+
+            # 检查昨日库是否存在 ai_filter_analyzed_news 表及其字段
+            analyzed_cols = set()
+            has_analyzed_tbl = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ai_filter_analyzed_news'"
+            ).fetchone()
+            if has_analyzed_tbl:
+                analyzed_cols = {
+                    r["name"] for r in conn.execute("PRAGMA table_info(ai_filter_analyzed_news)").fetchall()
+                }
+
+            # 1. 加载昨日热榜已匹配结果 & 已分析标题集合
+            y_hot_matched: Dict[str, Tuple[str, float]] = {}
+            y_hot_analyzed: set = set()
+            if pending_news:
+                for row in conn.execute(
+                    """
+                    SELECT n.title, t.tag, r.relevance_score
+                    FROM ai_filter_results r
+                    JOIN ai_filter_tags t ON r.tag_id = t.id
+                    JOIN news_items n ON r.news_item_id = n.id
+                    WHERE r.source_type = 'hotlist'
+                      AND r.status = 'active'
+                      AND t.status = 'active'
+                      AND t.interests_file = ?
+                    """,
+                    (effective_interests_file,),
+                ):
+                    t_key = (row["title"] or "").strip()
+                    if not t_key:
+                        continue
+                    prev = y_hot_matched.get(t_key)
+                    sc = float(row["relevance_score"] or 0.0)
+                    if prev is None or sc > prev[1]:
+                        y_hot_matched[t_key] = (row["tag"], sc)
+
+                if {"news_item_id", "source_type", "interests_file"}.issubset(analyzed_cols):
+                    hash_cond = "AND a.prompt_hash = ?" if "prompt_hash" in analyzed_cols else ""
+                    params = (effective_interests_file, current_hash) if hash_cond else (effective_interests_file,)
+                    for row in conn.execute(
+                        f"""
+                        SELECT n.title
+                        FROM ai_filter_analyzed_news a
+                        JOIN news_items n ON a.news_item_id = n.id
+                        WHERE a.source_type = 'hotlist'
+                          AND a.interests_file = ?
+                          {hash_cond}
+                        """,
+                        params,
+                    ):
+                        t_key = (row["title"] or "").strip()
+                        if t_key:
+                            y_hot_analyzed.add(t_key)
+
+            # 2. 加载昨日 RSS 已匹配结果 & 已分析标题集合
+            y_rss_matched: Dict[str, Tuple[str, float]] = {}
+            y_rss_analyzed: set = set()
+            yesterday_rss_db = output_dir / "rss" / f"{yesterday_str}.db"
+            if pending_rss and self._rss_enabled and yesterday_rss_db.exists():
+                rconn = sqlite3.connect(str(yesterday_rss_db))
+                rconn.row_factory = sqlite3.Row
+                y_rss_id_to_title = {
+                    r["id"]: (r["title"] or "").strip()
+                    for r in rconn.execute("SELECT id, title FROM rss_items")
+                }
+                rconn.close()
+
+                for row in conn.execute(
+                    """
+                    SELECT r.news_item_id, t.tag, r.relevance_score
+                    FROM ai_filter_results r
+                    JOIN ai_filter_tags t ON r.tag_id = t.id
+                    WHERE r.source_type = 'rss'
+                      AND r.status = 'active'
+                      AND t.status = 'active'
+                      AND t.interests_file = ?
+                    """,
+                    (effective_interests_file,),
+                ):
+                    t_key = y_rss_id_to_title.get(row["news_item_id"], "")
+                    if not t_key:
+                        continue
+                    prev = y_rss_matched.get(t_key)
+                    sc = float(row["relevance_score"] or 0.0)
+                    if prev is None or sc > prev[1]:
+                        y_rss_matched[t_key] = (row["tag"], sc)
+
+                if {"news_item_id", "source_type", "interests_file"}.issubset(analyzed_cols):
+                    hash_cond = "AND prompt_hash = ?" if "prompt_hash" in analyzed_cols else ""
+                    params = (effective_interests_file, current_hash) if hash_cond else (effective_interests_file,)
+                    for row in conn.execute(
+                        f"""
+                        SELECT news_item_id
+                        FROM ai_filter_analyzed_news
+                        WHERE source_type = 'rss'
+                          AND interests_file = ?
+                          {hash_cond}
+                        """,
+                        params,
+                    ):
+                        t_key = y_rss_id_to_title.get(row["news_item_id"], "")
+                        if t_key:
+                            y_rss_analyzed.add(t_key)
+
+            conn.close()
+
+            # 3. 过滤待分析队列，复用昨日已打分/已分析条目
+            inherited_results: List[Dict] = []
+            inherited_hot_ids: List[int] = []
+            remaining_news: List[Dict] = []
+            for n in pending_news:
+                t_key = (n.get("title") or "").strip()
+                if t_key in y_hot_matched and y_hot_matched[t_key][0] in today_tag_id_map:
+                    tag_name, sc = y_hot_matched[t_key]
+                    inherited_results.append({
+                        "news_item_id": n["id"],
+                        "tag_id": today_tag_id_map[tag_name],
+                        "score": sc,
+                        "relevance_score": sc,
+                        "source_type": "hotlist",
+                    })
+                    inherited_hot_ids.append(n["id"])
+                elif t_key in y_hot_analyzed:
+                    inherited_hot_ids.append(n["id"])
+                else:
+                    remaining_news.append(n)
+
+            inherited_rss_ids: List[int] = []
+            remaining_rss: List[Dict] = []
+            for n in pending_rss:
+                t_key = (n.get("title") or "").strip()
+                if t_key in y_rss_matched and y_rss_matched[t_key][0] in today_tag_id_map:
+                    tag_name, sc = y_rss_matched[t_key]
+                    inherited_results.append({
+                        "news_item_id": n["id"],
+                        "tag_id": today_tag_id_map[tag_name],
+                        "score": sc,
+                        "relevance_score": sc,
+                        "source_type": "rss",
+                    })
+                    inherited_rss_ids.append(n["id"])
+                elif t_key in y_rss_analyzed:
+                    inherited_rss_ids.append(n["id"])
+                else:
+                    remaining_rss.append(n)
+
+            if inherited_hot_ids or inherited_rss_ids:
+                self._save_results(
+                    inherited_results,
+                    inherited_hot_ids,
+                    inherited_rss_ids,
+                    effective_interests_file,
+                    current_hash,
+                )
+                print(
+                    f"[AI筛选] 跨日缓存继承 ({yesterday_str}): "
+                    f"热榜复用 {len(inherited_hot_ids)} 条, RSS复用 {len(inherited_rss_ids)} 条 "
+                    f"(其中命中 {len(inherited_results)} 条); "
+                    f"剩余发送AI: 热榜 {len(remaining_news)} 条, RSS {len(remaining_rss)} 条"
+                )
+
+            return remaining_news, remaining_rss
+        except Exception as e:
+            print(f"[AI筛选] 尝试继承昨日评分缓存失败，按全量待分析处理: {e}")
+            return pending_news, pending_rss
 
     def _get_last_report_cursor(self, now_dt: datetime, output_dir: Path) -> str:
         """获取上一次正式报告的时间戳 (YYYY-MM-DD HH:MM，本地时区)"""
@@ -382,6 +644,11 @@ class AIFilterPipeline:
             print(f"[AI筛选][DEBUG] 数据库存储 hash: {stored_hash}")
             print(f"[AI筛选][DEBUG] hash 对比: stored={stored_hash} vs current={current_hash} → {'匹配' if stored_hash == current_hash else '不匹配'}")
 
+        # [CUSTOM-INCREMENTAL] 跨日新库无标签时优先从昨日库继承（无昨日库或 hash 变更则按全新提取）
+        if stored_hash is None:
+            if self._inherit_yesterday_tags(effective_interests_file, current_hash):
+                stored_hash = current_hash
+
         if stored_hash != current_hash:
             self._handle_tag_update(
                 ai_filter, interests_content, current_hash, stored_hash,
@@ -407,6 +674,11 @@ class AIFilterPipeline:
         self._print_pending_stats(
             all_news, analyzed_hotlist, pending_news,
             all_rss, analyzed_rss, pending_rss, freshness_filtered_rss,
+        )
+
+        # [CUSTOM-INCREMENTAL] 跨日复用昨日已打分/已分析条目，避免 00:00 冷启动重复送 AI
+        pending_news, pending_rss = self._inherit_yesterday_classifications(
+            pending_news, pending_rss, active_tags, effective_interests_file, current_hash
         )
 
         total_pending = len(pending_news) + len(pending_rss)
