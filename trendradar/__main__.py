@@ -304,6 +304,153 @@ class NewsAnalyzer:
                             entry["title"] = trans_map[orig]
 
         return rss_items, rss_new_items, standalone_data
+
+    def _cluster_dedup_groups(
+        self,
+        hotlist_groups: Optional[List[Dict]],
+        rss_groups: Optional[List[Dict]],
+        label: str = "主列表",
+    ) -> Tuple[Optional[List[Dict]], Optional[List[Dict]]]:
+        """
+        调用 AI 对同一标签内的候选标题做语义聚类去重（不修改数据库）：
+        - 合并跨时段、跨语种的同一事件，以及盘中连续行情阶梯报点
+        - 采用模式 B：保留信息最全/最新的一条，将被合并条目的来源拼接到角标（如 财联社 · 华尔街见闻）
+        """
+        ai_config = self.ctx.config.get("AI", {})
+        if not ai_config.get("API_KEY"):
+            return hotlist_groups, rss_groups
+
+        id_to_ref: Dict[int, Tuple[str, str, Dict]] = {}
+        prompt_lines: List[str] = []
+        seq = 1
+
+        for sec_code, sec_name, groups in (
+            ("H", "热榜", hotlist_groups),
+            ("R", "RSS", rss_groups),
+        ):
+            if not groups:
+                continue
+            for grp in groups:
+                tag = grp.get("word", "")
+                titles = grp.get("titles", [])
+                if len(titles) < 2:
+                    continue
+                prompt_lines.append(f"\n### [{sec_code}] {tag}")
+                for entry in titles:
+                    id_to_ref[seq] = (sec_code, tag, entry)
+                    src = entry.get("source_name", "")
+                    t_str = entry.get("time_display", "")
+                    title = entry.get("title", "")
+                    meta = f"[{src}]" if src else ""
+                    if t_str:
+                        meta += f"({t_str})"
+                    prompt_lines.append(f"[{seq}] {meta} {title}")
+                    seq += 1
+
+        if not id_to_ref:
+            return hotlist_groups, rss_groups
+
+        try:
+            from trendradar.ai.client import AIClient
+
+            client = AIClient(ai_config)
+            messages = [
+                {
+                    "role": "system",
+                    "content": (
+                        "你是新闻去重助手。请检查同一分组（相同 ### [H/R] 标签）下的标题，找出重复报道：\n"
+                        "1. 同一事件的多源/多时段改写（如多家媒体报道同一家公司的同一笔收购、同一项发布）；\n"
+                        "2. 同一交易品种在盘中的连续行情阶梯报点（如现货黄金/白银/原油/期指在几小时内连续突破多个点位或涨跌幅快报）。\n"
+                        "规则：\n"
+                        "- 严禁跨分组（不同 ### 标题之间）合并；\n"
+                        "- 每组重复中选择【时间最新】且【信息最完整】的一条作为 keep，其余放入 merge；\n"
+                        "- 没有重复的条目不要输出；\n"
+                        "- 严格只返回 JSON 数组，格式：[{\"keep\": 2, \"merge\": [1, 4]}]，无重复则返回 []。"
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": "请对以下同标签新闻进行语义去重：\n" + "\n".join(prompt_lines),
+                },
+            ]
+            raw_resp = client.chat(messages)
+            if not raw_resp or not raw_resp.strip():
+                return hotlist_groups, rss_groups
+
+            json_str = raw_resp.strip()
+            if "```json" in json_str:
+                json_str = json_str.split("```json", 1)[1].split("```", 1)[0].strip()
+            elif "```" in json_str:
+                json_str = json_str.split("```", 2)[1].strip()
+
+            clusters = None
+            try:
+                clusters = json.loads(json_str)
+            except Exception:
+                from json_repair import repair_json
+                clusters = repair_json(json_str, return_objects=True)
+
+            if not isinstance(clusters, list):
+                return hotlist_groups, rss_groups
+
+            dropped_entries = set()
+            merged_count = 0
+
+            for item in clusters:
+                if not isinstance(item, dict):
+                    continue
+                keep_id = item.get("keep")
+                merge_ids = item.get("merge", [])
+                if keep_id not in id_to_ref or not isinstance(merge_ids, list):
+                    continue
+
+                k_sec, k_tag, k_entry = id_to_ref[keep_id]
+                if id(k_entry) in dropped_entries:
+                    continue
+
+                # 收集保留条目的已有来源（保持顺序去重）
+                sources = [s.strip() for s in k_entry.get("source_name", "").split(" · ") if s.strip()]
+
+                for mid in merge_ids:
+                    if mid == keep_id or mid not in id_to_ref:
+                        continue
+                    m_sec, m_tag, m_entry = id_to_ref[mid]
+                    # 严格校验必须属于同一分区且同一标签，防止越界合并
+                    if (m_sec, m_tag) != (k_sec, k_tag) or id(m_entry) in dropped_entries:
+                        continue
+
+                    for s in m_entry.get("source_name", "").split(" · "):
+                        s_clean = s.strip()
+                        if s_clean and s_clean not in sources:
+                            sources.append(s_clean)
+
+                    if m_entry.get("is_new"):
+                        k_entry["is_new"] = True
+
+                    dropped_entries.add(id(m_entry))
+                    merged_count += 1
+
+                if sources:
+                    k_entry["source_name"] = " · ".join(sources)
+
+            if merged_count > 0:
+                for groups in (hotlist_groups, rss_groups):
+                    if not groups:
+                        continue
+                    cleaned_groups = []
+                    for grp in groups:
+                        new_titles = [t for t in grp.get("titles", []) if id(t) not in dropped_entries]
+                        if new_titles:
+                            grp["titles"] = new_titles
+                            grp["count"] = len(new_titles)
+                            cleaned_groups.append(grp)
+                    groups[:] = cleaned_groups
+                print(f"[去重] AI 同标签语义聚类 ({label})：合并 {merged_count} 条重复/刷屏快讯")
+
+        except Exception as e:
+            print(f"[去重] AI 语义聚类异常（已跳过，保留原列表）: {e}")
+
+        return hotlist_groups, rss_groups
     # =========================================================================
     # [CUSTOM-INCREMENTAL] 结束
     # =========================================================================
@@ -843,34 +990,10 @@ class NewsAnalyzer:
                 self.ctx.rank_threshold,
             )
 
-        # AI 分析（如果启用，用于 HTML 报告；支持纯 RSS/纯联网搜索模式）
-        # [CUSTOM-INCREMENTAL] 跨库混合模式下，AI 分析仅读取纯区间新增 RSS（rss_new_items），隔离早间旧闻干扰
-        interval_active = os.environ.get("TRENDRADAR_INTERVAL_QUERY_ACTIVE") == "1"
-        ai_rss_input = rss_new_items if interval_active else rss_items
-
-        ai_result = None
-        ai_config = self.ctx.config.get("AI_ANALYSIS", {})
-        has_ai_input = bool(
-            stats
-            or (ai_config.get("INCLUDE_RSS", True) and ai_rss_input)
-            or (ai_config.get("INCLUDE_WEB_SEARCH", True) and search_items)
-            or (ai_config.get("INCLUDE_STANDALONE", False) and standalone_data)
-        )
-        if ai_config.get("ENABLED", False) and has_ai_input:
-            # 获取模式策略来确定报告类型
-            mode_strategy = self._get_mode_strategy()
-            report_type = mode_strategy["report_type"]
-            ai_result = self._run_ai_analysis(
-                stats, ai_rss_input, mode, report_type, id_to_name,
-                current_results=data_source, schedule=schedule,
-                standalone_data=standalone_data,
-                search_items=search_items,
-            )
-
         # [CUSTOM-INCREMENTAL] 判断当前是否为静默采集时段（既不做 AI 分析也不推送）
         is_silent_collect = bool(schedule is not None and not schedule.analyze and not schedule.push)
 
-        # 翻译 RSS、独立展示区与联网搜索内容（静默采集时段跳过；正式出报时段去重并跳过纯中文标题）
+        # 1. 翻译 RSS、独立展示区与联网搜索内容（静默采集时段跳过；正式出报时段先翻译再聚类与分析）
         trans_config = self.ctx.config.get("AI_TRANSLATION", {})
         translate_report_func = None  # 供 HTML 翻译热榜 report_data（在过滤之后翻译）
         if trans_config.get("ENABLED", False) and is_silent_collect:
@@ -900,6 +1023,43 @@ class NewsAnalyzer:
                     skip_rss=True, skip_standalone=True,
                 )
                 return translated_rd
+
+        # 2. [CUSTOM-INCREMENTAL] 正式出报前对同标签候选做 AI 语义聚类去重（置于 AI 研报之前）
+        interval_active = os.environ.get("TRENDRADAR_INTERVAL_QUERY_ACTIVE") == "1"
+        if not is_silent_collect:
+            if interval_active and rss_new_items is not None:
+                stats, rss_new_items = self._cluster_dedup_groups(
+                    stats, rss_new_items, label="热榜+本时段新增RSS"
+                )
+                if rss_items:
+                    _, rss_items = self._cluster_dedup_groups(
+                        None, rss_items, label="全天RSS回溯区"
+                    )
+            else:
+                stats, rss_items = self._cluster_dedup_groups(
+                    stats, rss_items, label="热榜+RSS"
+                )
+
+        # 3. AI 分析（在翻译和语义去重之后执行，避免重复快讯干扰研报判断）
+        ai_rss_input = rss_new_items if interval_active else rss_items
+
+        ai_result = None
+        ai_config = self.ctx.config.get("AI_ANALYSIS", {})
+        has_ai_input = bool(
+            stats
+            or (ai_config.get("INCLUDE_RSS", True) and ai_rss_input)
+            or (ai_config.get("INCLUDE_WEB_SEARCH", True) and search_items)
+            or (ai_config.get("INCLUDE_STANDALONE", False) and standalone_data)
+        )
+        if ai_config.get("ENABLED", False) and has_ai_input:
+            mode_strategy = self._get_mode_strategy()
+            report_type = mode_strategy["report_type"]
+            ai_result = self._run_ai_analysis(
+                stats, ai_rss_input, mode, report_type, id_to_name,
+                current_results=data_source, schedule=schedule,
+                standalone_data=standalone_data,
+                search_items=search_items,
+            )
 
         # 计算 RSS / 联网搜索匹配条数（供 HTML 和推送共用）
         self._rss_matched_count = sum(stat.get("count", 0) for stat in rss_items) if rss_items else 0
