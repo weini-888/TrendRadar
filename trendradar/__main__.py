@@ -1061,6 +1061,23 @@ class NewsAnalyzer:
                 search_items=search_items,
             )
 
+        # [CUSTOM-INCREMENTAL] 跨库区间模式下，同步更新 new_titles 为“区间累计+高分+去重后”的热榜新增，对齐顶部统计口径
+        if interval_active and isinstance(new_titles, dict):
+            name_to_id = {v: k for k, v in id_to_name.items()} if id_to_name else {}
+            new_titles.clear()
+            for stat in stats or []:
+                for entry in stat.get("titles", []):
+                    if not entry.get("is_new"):
+                        continue
+                    primary_src = entry.get("source_name", "").split(" · ")[0].strip()
+                    src_id = name_to_id.get(primary_src, primary_src or "hotlist")
+                    new_titles.setdefault(src_id, {})[entry["title"]] = {
+                        "ranks": entry.get("ranks", []),
+                        "url": entry.get("url", ""),
+                        "mobileUrl": entry.get("mobile_url", ""),
+                        "count": entry.get("count", 1),
+                    }
+
         # 计算 RSS / 联网搜索匹配条数（供 HTML 和推送共用）
         self._rss_matched_count = sum(stat.get("count", 0) for stat in rss_items) if rss_items else 0
         self._search_matched_count = sum(stat.get("count", 0) for stat in search_items) if search_items else 0
