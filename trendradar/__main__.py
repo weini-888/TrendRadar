@@ -1096,16 +1096,18 @@ class NewsAnalyzer:
             html_ai = ai_result if display_regions.get("AI_ANALYSIS", True) else None
             html_search = search_items if display_regions.get("WEB_SEARCH", True) else None
             html_search_new = search_new_items if (display_regions.get("WEB_SEARCH", True) and display_regions.get("NEW_ITEMS", True)) else None
+            html_new_titles = new_titles if display_regions.get("NEW_ITEMS", True) else None
+            html_rss_new = rss_new_items if display_regions.get("NEW_ITEMS", True) else None
             html_file = self.ctx.generate_html(
                 stats,
                 total_titles,
                 failed_ids=failed_ids,
-                new_titles=new_titles,
+                new_titles=html_new_titles,
                 id_to_name=id_to_name,
                 mode=mode,
                 update_info=self.update_info if self.ctx.config["SHOW_VERSION_UPDATE"] else None,
                 rss_items=rss_items,
-                rss_new_items=rss_new_items,
+                rss_new_items=html_rss_new,
                 search_items=html_search,
                 search_new_items=html_search_new,
                 ai_analysis=html_ai,
@@ -1208,8 +1210,11 @@ class NewsAnalyzer:
                         search_items=search_items,
                     )
 
-            # 准备报告数据
-            report_data = self.ctx.prepare_report(stats, failed_ids, new_titles, id_to_name, mode, frequency_file=self.frequency_file)
+            # 准备报告数据（遵循 display.regions.new_items 开关）
+            display_regions = cfg.get("DISPLAY", {}).get("REGIONS", {})
+            push_new_titles = new_titles if display_regions.get("NEW_ITEMS", True) else None
+            push_rss_new = rss_new_items if display_regions.get("NEW_ITEMS", True) else None
+            report_data = self.ctx.prepare_report(stats, failed_ids, push_new_titles, id_to_name, mode, frequency_file=self.frequency_file)
 
             # 注入元数据（用于推送头部展示）
             report_data["hotlist_total"] = self._hotlist_total_count
@@ -1238,7 +1243,7 @@ class NewsAnalyzer:
                 mode=mode,
                 html_file_path=html_file_path,
                 rss_items=rss_items,
-                rss_new_items=rss_new_items,
+                rss_new_items=push_rss_new,
                 search_items=search_items,
                 search_new_items=search_new_items,
                 ai_analysis=ai_result,
