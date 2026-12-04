@@ -632,7 +632,7 @@ class AIFilterPipeline:
 
         if self._debug:
             print(f"[AI筛选][DEBUG] 兴趣描述 hash: {current_hash}")
-            print(f"[AI筛选][DEBUG] 兴趣描述内容 ({len(interests_content)} 字符):\n{interests_content}")
+            # print(f"[AI筛选][DEBUG] 兴趣描述内容 ({len(interests_content)} 字符):\n{interests_content}")
 
         # 2. 开启批量模式
         self.storage.begin_batch()
