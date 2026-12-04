@@ -1017,12 +1017,46 @@ class NewsAnalyzer:
                     display_regions=display_regions,
                 )
 
-            def translate_report_func(rd, _d=dispatcher, _r=display_regions):
-                translated_rd, _, _, _ = _d.translate_content(
-                    report_data=rd, display_regions=_r,
+            def translate_report_func(rd, _d=dispatcher, _r=display_regions, _tc=trans_config):
+                if not _tc.get("SCOPE", {}).get("HOTLIST", False):
+                    return rd
+                target_lang = _tc.get("LANGUAGE", "中文")
+                unique_foreign = []
+                seen_foreign = set()
+                for section_key in ("stats", "new_titles"):
+                    for grp in rd.get(section_key) or []:
+                        for entry in grp.get("titles") or []:
+                            orig = entry.get("title", "")
+                            if orig and orig not in seen_foreign and self._needs_zh_translation(orig, target_lang):
+                                seen_foreign.add(orig)
+                                unique_foreign.append(orig)
+                if not unique_foreign:
+                    print("[翻译] 热榜均为中文，跳过 AI 翻译以节省 Token")
+                    return rd
+                print(f"[翻译] 热榜去重并跳过中文后：仅发送 {len(unique_foreign)} 条外文标题")
+                fake_rd = {
+                    "stats": [{"word": "__foreign_hot__", "titles": [{"title": t} for t in unique_foreign]}],
+                    "new_titles": [],
+                }
+                translated_fake, _, _, _ = _d.translate_content(
+                    report_data=fake_rd, display_regions=_r,
                     skip_rss=True, skip_standalone=True,
                 )
-                return translated_rd
+                trans_map = {}
+                fake_stats = translated_fake.get("stats") or []
+                if fake_stats and len(fake_stats[0].get("titles") or []) == len(unique_foreign):
+                    for orig, item in zip(unique_foreign, fake_stats[0]["titles"]):
+                        new_t = item.get("title", "")
+                        if new_t and new_t != orig:
+                            trans_map[orig] = new_t
+                if trans_map:
+                    for section_key in ("stats", "new_titles"):
+                        for grp in rd.get(section_key) or []:
+                            for entry in grp.get("titles") or []:
+                                orig = entry.get("title", "")
+                                if orig in trans_map:
+                                    entry["title"] = trans_map[orig]
+                return rd
 
         # 2. [CUSTOM-INCREMENTAL] 正式出报前对同标签候选做 AI 语义聚类去重（置于 AI 研报之前）
         interval_active = os.environ.get("TRENDRADAR_INTERVAL_QUERY_ACTIVE") == "1"
