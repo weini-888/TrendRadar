@@ -1170,6 +1170,88 @@ class NewsAnalyzer:
 
         return stats, html_file, ai_result, rss_items, standalone_data, rss_new_items, search_items, search_new_items
 
+    def _send_dingtalk_link_notice(
+        self,
+        dingtalk_urls: str,
+        report_type: str,
+        mode: str,
+        html_file_path: Optional[str],
+        news_count: int,
+        rss_count: int,
+        search_count: int,
+    ) -> bool:
+        """向钉钉发送精简报告生成提醒与对应历史 HTML 报告链接"""
+        import urllib.request
+        import yaml
+
+        base_url = self.ctx.config.get("REPORT_BASE_URL", "")
+        if not base_url:
+            try:
+                raw_cfg = yaml.safe_load(Path("config/config.yaml").read_text(encoding="utf-8")) or {}
+                base_url = (raw_cfg.get("notification") or {}).get("report_base_url", "")
+            except Exception:
+                pass
+        base_url = (base_url or "http://localhost:8888").rstrip("/")
+        if html_file_path:
+            norm_path = html_file_path.replace("\\", "/")
+            if norm_path.startswith("output/"):
+                rel_path = norm_path[len("output/"):]
+            else:
+                rel_path = norm_path.lstrip("/")
+            report_url = f"{base_url}/{rel_path}"
+        else:
+            report_url = f"{base_url}/html/latest/{mode}.html"
+
+        now_str = self.ctx.get_time().strftime("%Y-%m-%d %H:%M")
+        parts = []
+        if news_count > 0:
+            parts.append(f"热榜 {news_count} 条")
+        if rss_count > 0:
+            parts.append(f"RSS {rss_count} 条")
+        if search_count > 0:
+            parts.append(f"搜索 {search_count} 条")
+        summary_str = " + ".join(parts) if parts else "已完成更新"
+
+        title = f"TR news 热点新闻报告已生成（{report_type}）"
+        md_text = (
+            f"### {title}\n\n"
+            f"- **生成时间**：{now_str}\n"
+            f"- **本期收录**：{summary_str}\n"
+            f"- **报告链接**：[点击查看完整网页报告]({report_url})\n\n"
+            f"> 历史直达：`{report_url}`"
+        )
+        payload = json.dumps(
+            {
+                "msgtype": "markdown",
+                "markdown": {
+                    "title": title,
+                    "text": md_text,
+                },
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
+
+        urls = [u.strip() for u in dingtalk_urls.split(";") if u.strip()]
+        any_ok = False
+        for idx, url in enumerate(urls, 1):
+            try:
+                req = urllib.request.Request(
+                    url,
+                    data=payload,
+                    headers={"Content-Type": "application/json; charset=utf-8"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    resp_data = json.loads(resp.read().decode("utf-8"))
+                    if resp_data.get("errcode") == 0:
+                        print(f"[推送] 钉钉精简链接通知发送成功 (账号 {idx}): {report_url}")
+                        any_ok = True
+                    else:
+                        print(f"[推送] 钉钉通知返回异常 (账号 {idx}): {resp_data}")
+            except Exception as e:
+                print(f"[推送] 钉钉精简链接通知发送失败 (账号 {idx}): {e}")
+        return any_ok
+
     def _send_notification_if_needed(
         self,
         stats: List[Dict],
@@ -1271,12 +1353,27 @@ class NewsAnalyzer:
             # 是否发送版本更新信息
             update_info_to_send = self.update_info if cfg["SHOW_VERSION_UPDATE"] else None
 
-            # 使用 NotificationDispatcher 发送到所有渠道
+            # [CUSTOM-INCREMENTAL] 钉钉单独发送精简报告链接通知，不走全量长文拆分推送
+            orig_dingtalk_url = cfg.get("DINGTALK_WEBHOOK_URL", "")
+            dingtalk_ok = False
+            if orig_dingtalk_url and orig_dingtalk_url.strip():
+                dingtalk_ok = self._send_dingtalk_link_notice(
+                    dingtalk_urls=orig_dingtalk_url.strip(),
+                    report_type=report_type,
+                    mode=mode,
+                    html_file_path=html_file_path,
+                    news_count=news_count,
+                    rss_count=rss_count,
+                    search_count=search_count,
+                )
+
+            # 使用 NotificationDispatcher 发送其余渠道（如邮件完整报告）
             # RSS/独立展示区/联网搜索/热榜均已在分析流水线中完成去重翻译，推送阶段临时关闭热榜翻译避免重复调用
             dispatcher = self.ctx.create_notification_dispatcher()
             hotlist_scope = cfg.get("AI_TRANSLATION", {}).get("SCOPE", {})
             orig_hot_flag = hotlist_scope.get("HOTLIST", False)
             hotlist_scope["HOTLIST"] = False
+            cfg["DINGTALK_WEBHOOK_URL"] = ""
             try:
                 results = dispatcher.dispatch_all(
                     report_data=report_data,
@@ -1295,19 +1392,21 @@ class NewsAnalyzer:
                 )
             finally:
                 hotlist_scope["HOTLIST"] = orig_hot_flag
+                cfg["DINGTALK_WEBHOOK_URL"] = orig_dingtalk_url
 
-            if not results:
+            any_pushed = bool(results and any(results.values())) or dingtalk_ok
+            if not results and not dingtalk_ok:
                 print("未配置任何通知渠道，跳过通知发送")
                 return False
 
             # 记录推送成功
-            if any(results.values()):
+            if any_pushed:
                 if schedule.once_push and schedule.period_key:
                     scheduler = self.ctx.create_scheduler()
                     date_str = self.ctx.format_date()
                     scheduler.record_execution(schedule.period_key, "push", date_str)
 
-            return True
+            return any_pushed
 
         elif cfg["ENABLE_NOTIFICATION"] and not has_notification:
             print("⚠️ 警告：通知功能已启用但未配置任何通知渠道，将跳过通知发送")
