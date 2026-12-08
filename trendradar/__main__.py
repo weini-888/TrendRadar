@@ -1050,6 +1050,11 @@ class NewsAnalyzer:
                         if new_t and new_t != orig:
                             trans_map[orig] = new_t
                 if trans_map:
+                    for grp in stats or []:
+                        for entry in grp.get("titles") or []:
+                            orig = entry.get("title", "")
+                            if orig in trans_map:
+                                entry["title"] = trans_map[orig]
                     for section_key in ("stats", "new_titles"):
                         for grp in rd.get(section_key) or []:
                             for entry in grp.get("titles") or []:
@@ -1267,23 +1272,29 @@ class NewsAnalyzer:
             update_info_to_send = self.update_info if cfg["SHOW_VERSION_UPDATE"] else None
 
             # 使用 NotificationDispatcher 发送到所有渠道
-            # RSS/独立展示区/联网搜索数据已在分析流水线中翻译过，跳过重复翻译（仅翻译热榜 report_data）
+            # RSS/独立展示区/联网搜索/热榜均已在分析流水线中完成去重翻译，推送阶段临时关闭热榜翻译避免重复调用
             dispatcher = self.ctx.create_notification_dispatcher()
-            results = dispatcher.dispatch_all(
-                report_data=report_data,
-                report_type=report_type,
-                update_info=update_info_to_send,
-                proxy_url=self.proxy_url,
-                mode=mode,
-                html_file_path=html_file_path,
-                rss_items=rss_items,
-                rss_new_items=push_rss_new,
-                search_items=search_items,
-                search_new_items=search_new_items,
-                ai_analysis=ai_result,
-                standalone_data=standalone_data,
-                skip_translation=True,
-            )
+            hotlist_scope = cfg.get("AI_TRANSLATION", {}).get("SCOPE", {})
+            orig_hot_flag = hotlist_scope.get("HOTLIST", False)
+            hotlist_scope["HOTLIST"] = False
+            try:
+                results = dispatcher.dispatch_all(
+                    report_data=report_data,
+                    report_type=report_type,
+                    update_info=update_info_to_send,
+                    proxy_url=self.proxy_url,
+                    mode=mode,
+                    html_file_path=html_file_path,
+                    rss_items=rss_items,
+                    rss_new_items=push_rss_new,
+                    search_items=search_items,
+                    search_new_items=search_new_items,
+                    ai_analysis=ai_result,
+                    standalone_data=standalone_data,
+                    skip_translation=True,
+                )
+            finally:
+                hotlist_scope["HOTLIST"] = orig_hot_flag
 
             if not results:
                 print("未配置任何通知渠道，跳过通知发送")
