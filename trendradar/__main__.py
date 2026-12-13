@@ -1064,7 +1064,7 @@ class NewsAnalyzer:
                 self._postprocess_display_items(
                     stats=stats,
                     rss_items=rss_items,
-                    rss_new_items=push_rss_new,
+                    rss_new_items=rss_new_items,
                     rd=rd,
                 )
                 return rd
@@ -1136,6 +1136,11 @@ class NewsAnalyzer:
             print("[HTML] 调度器: 静默采集时段，跳过生成静态 HTML 报告")
 
         if should_generate_html:
+            self._postprocess_display_items(
+                stats=stats,
+                rss_items=rss_items,
+                rss_new_items=rss_new_items,
+            )
             display_regions = self.ctx.config.get("DISPLAY", {}).get("REGIONS", {})
             html_standalone = standalone_data if display_regions.get("STANDALONE", False) else None
             html_ai = ai_result if display_regions.get("AI_ANALYSIS", True) else None
