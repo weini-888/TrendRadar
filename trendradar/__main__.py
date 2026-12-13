@@ -393,8 +393,23 @@ class NewsAnalyzer:
             if not isinstance(clusters, list):
                 return hotlist_groups, rss_groups
 
+            def _entry_earliest_key(ent: Dict) -> str:
+                pub = str(ent.get("published_at") or "").strip().replace("T", " ")
+                if pub:
+                    return pub
+                td = str(ent.get("time_display") or "").strip()
+                m_full = re.match(r"^(\d{2}-\d{2})\s+(\d{2})[-:](\d{2})", td)
+                if m_full:
+                    return f"{m_full.group(1)} {m_full.group(2)}:{m_full.group(3)}"
+                m_hm = re.match(r"^(\d{2})[-:](\d{2})", td)
+                if m_hm:
+                    return f"99-99 {m_hm.group(1)}:{m_hm.group(2)}"
+                ft = str(ent.get("first_time") or "").strip().replace("-", ":")
+                return f"99-99 {ft}" if ft else "99-99 99:99"
+
             dropped_entries = set()
             merged_count = 0
+            merge_logs: List[str] = []
 
             for item in clusters:
                 if not isinstance(item, dict):
@@ -408,9 +423,18 @@ class NewsAnalyzer:
                 if id(k_entry) in dropped_entries:
                     continue
 
-                # 收集保留条目的已有来源（保持顺序去重）
-                sources = [s.strip() for s in k_entry.get("source_name", "").split(" · ") if s.strip()]
+                k_orig_src = k_entry.get("source_name", "")
+                k_title = k_entry.get("title", "")
 
+                # 记录各来源的最早出现时间，使先发平台排在角标最前面
+                src_earliest: Dict[str, str] = {}
+                k_time = _entry_earliest_key(k_entry)
+                for s in k_orig_src.split(" · "):
+                    s_clean = s.strip()
+                    if s_clean:
+                        src_earliest[s_clean] = k_time
+
+                merged_items_desc: List[str] = []
                 for mid in merge_ids:
                     if mid == keep_id or mid not in id_to_ref:
                         continue
@@ -419,19 +443,30 @@ class NewsAnalyzer:
                     if (m_sec, m_tag) != (k_sec, k_tag) or id(m_entry) in dropped_entries:
                         continue
 
-                    for s in m_entry.get("source_name", "").split(" · "):
+                    m_src = m_entry.get("source_name", "")
+                    m_time = _entry_earliest_key(m_entry)
+                    for s in m_src.split(" · "):
                         s_clean = s.strip()
-                        if s_clean and s_clean not in sources:
-                            sources.append(s_clean)
+                        if s_clean:
+                            if s_clean not in src_earliest or m_time < src_earliest[s_clean]:
+                                src_earliest[s_clean] = m_time
 
                     if m_entry.get("is_new"):
                         k_entry["is_new"] = True
 
+                    merged_items_desc.append(f"[{m_src}] {m_entry.get('title', '')}")
                     dropped_entries.add(id(m_entry))
                     merged_count += 1
 
-                if sources:
-                    k_entry["source_name"] = " · ".join(sources)
+                if src_earliest:
+                    ordered_sources = sorted(src_earliest.keys(), key=lambda s: src_earliest[s])
+                    k_entry["source_name"] = " · ".join(ordered_sources)
+
+                if merged_items_desc:
+                    sec_label = "热榜" if k_sec == "H" else "RSS"
+                    merge_logs.append(
+                        f"[去重]   └─ [{sec_label}-{k_tag}] 保留: [{k_orig_src}] {k_title} <= 合并: {' ; '.join(merged_items_desc)}"
+                    )
 
             if merged_count > 0:
                 for groups in (hotlist_groups, rss_groups):
@@ -446,6 +481,8 @@ class NewsAnalyzer:
                             cleaned_groups.append(grp)
                     groups[:] = cleaned_groups
                 print(f"[去重] AI 同标签语义聚类 ({label})：合并 {merged_count} 条重复/刷屏快讯")
+                for log_line in merge_logs:
+                    print(log_line)
 
         except Exception as e:
             print(f"[去重] AI 语义聚类异常（已跳过，保留原列表）: {e}")
