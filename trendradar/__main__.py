@@ -1061,6 +1061,12 @@ class NewsAnalyzer:
                                 orig = entry.get("title", "")
                                 if orig in trans_map:
                                     entry["title"] = trans_map[orig]
+                self._postprocess_display_items(
+                    stats=stats,
+                    rss_items=rss_items,
+                    rss_new_items=push_rss_new,
+                    rd=rd,
+                )
                 return rd
 
         # 2. [CUSTOM-INCREMENTAL] 正式出报前对同标签候选做 AI 语义聚类去重（置于 AI 研报之前）
@@ -1169,6 +1175,131 @@ class NewsAnalyzer:
             )
 
         return stats, html_file, ai_result, rss_items, standalone_data, rss_new_items, search_items, search_new_items
+
+    def _postprocess_display_items(
+        self,
+        stats: Optional[List[Dict]],
+        rss_items: Optional[List] = None,
+        rss_new_items: Optional[List] = None,
+        rd: Optional[Dict] = None,
+    ) -> None:
+        """统一时间冒号格式、清理跨日已播报旧热榜的 NEW 标签，并按首次上榜/发布时间正序排列"""
+        import re
+        import sqlite3
+        from datetime import datetime, timedelta
+
+        today_str = self.ctx.format_date()  # YYYY-MM-DD
+        today_dt = datetime.strptime(today_str, "%Y-%m-%d")
+        today_mm_dd = today_dt.strftime("%m-%d")
+        curr_year = today_dt.year
+
+        # 1. 查询前一日数据库，识别在昨日末次推送前已存在的跨日挂榜旧热榜
+        carried_over_titles = set()
+        prev_dt = today_dt - timedelta(days=1)
+        prev_date_str = prev_dt.strftime("%Y-%m-%d")
+        prev_db = Path("output/news") / f"{prev_date_str}.db"
+        if prev_db.exists():
+            try:
+                conn = sqlite3.connect(str(prev_db))
+                cur = conn.cursor()
+                # 获取昨日最后一次推送时间（HH:MM:SS），无记录时按 18:00:00 兜底
+                last_push_hms = "18:00:00"
+                try:
+                    cur.execute(
+                        "SELECT MAX(executed_at) FROM schedule_records WHERE action = 'push'"
+                    )
+                    row = cur.fetchone()
+                    if row and row[0]:
+                        ts_part = str(row[0]).strip().split()[-1]
+                        if len(ts_part) >= 5:
+                            last_push_hms = ts_part if len(ts_part) >= 8 else f"{ts_part}:00"
+                except Exception:
+                    pass
+
+                cur.execute("SELECT title, first_crawl_time FROM news_items")
+                for title, first_ct in cur.fetchall():
+                    if not title:
+                        continue
+                    ct_str = str(first_ct or "").strip()
+                    ct_hms = ct_str.split()[-1].replace("-", ":") if ct_str else "00:00:00"
+                    if len(ct_hms) == 5:
+                        ct_hms += ":00"
+                    if ct_hms <= last_push_hms:
+                        carried_over_titles.add(title)
+                conn.close()
+            except Exception:
+                pass
+
+        def _fix_time_colon(td: str) -> str:
+            if not td:
+                return td
+            # 仅将时间部分 HH-MM 转为 HH:MM，保留日期 MM-DD 中的横杠
+            td = re.sub(r"^(\d{2}-\d{2}\s+)(\d{2})-(\d{2})", r"\1\2:\3", td)
+            td = re.sub(r"^(\d{2})-(\d{2})(?=$|~)", r"\1:\2", td)
+            td = re.sub(r"(~\d{2}-\d{2}\s+)(\d{2})-(\d{2})$", r"\1\2:\3", td)
+            td = re.sub(r"~(\d{2})-(\d{2})$", r"~\1:\2", td)
+            return td
+
+        def _hotlist_sort_key(entry: Dict):
+            td = entry.get("time_display") or ""
+            m_full = re.match(r"^(\d{2}-\d{2})\s+(\d{2}:\d{2})", td)
+            if m_full:
+                mm_dd, hh_mm = m_full.group(1), m_full.group(2)
+            else:
+                m_hm = re.match(r"^(\d{2}:\d{2})", td)
+                mm_dd = today_mm_dd
+                hh_mm = m_hm.group(1) if m_hm else "99:99"
+            yr = curr_year - 1 if (today_mm_dd.startswith("01-") and mm_dd.startswith("12-")) else curr_year
+            return (f"{yr:04d}-{mm_dd} {hh_mm}", entry.get("title", ""))
+
+        # 2. 处理热榜分组（格式修正 + 去跨日旧闻 NEW + 按最先上榜升序）
+        target_groups = []
+        if stats:
+            target_groups.extend(stats)
+        if rd:
+            target_groups.extend(rd.get("stats") or [])
+
+        for grp in target_groups:
+            titles = grp.get("titles") or []
+            for entry in titles:
+                if "time_display" in entry:
+                    entry["time_display"] = _fix_time_colon(entry["time_display"])
+                if "first_time" in entry and entry["first_time"]:
+                    entry["first_time"] = re.sub(
+                        r"^(\d{2})-(\d{2})$", r"\1:\2", str(entry["first_time"])
+                    )
+                if entry.get("title") in carried_over_titles:
+                    entry["is_new"] = False
+            titles.sort(key=_hotlist_sort_key)
+
+        if rd and rd.get("new_titles"):
+            cleaned_new_groups = []
+            for grp in rd.get("new_titles") or []:
+                kept = []
+                for entry in grp.get("titles") or []:
+                    if "time_display" in entry:
+                        entry["time_display"] = _fix_time_colon(entry["time_display"])
+                    if entry.get("title") not in carried_over_titles:
+                        kept.append(entry)
+                if kept:
+                    kept.sort(key=_hotlist_sort_key)
+                    grp["titles"] = kept
+                    cleaned_new_groups.append(grp)
+            rd["new_titles"] = cleaned_new_groups
+
+        # 3. RSS 按最先发布时间升序排列（最早发布排在最前面）
+        def _rss_sort_key(item) -> str:
+            if isinstance(item, dict):
+                pub = item.get("published_at") or item.get("pub_date") or item.get("time") or ""
+            else:
+                pub = getattr(item, "published_at", "") or getattr(item, "pub_date", "") or ""
+            pub_str = str(pub).strip().replace("T", " ")
+            return pub_str if pub_str else "9999-99-99 99:99:99"
+
+        if rss_items:
+            rss_items.sort(key=_rss_sort_key)
+        if rss_new_items:
+            rss_new_items.sort(key=_rss_sort_key)
 
     def _send_dingtalk_link_notice(
         self,
@@ -1352,6 +1483,13 @@ class NewsAnalyzer:
 
             # 是否发送版本更新信息
             update_info_to_send = self.update_info if cfg["SHOW_VERSION_UPDATE"] else None
+
+            self._postprocess_display_items(
+                stats=stats,
+                rss_items=rss_items,
+                rss_new_items=push_rss_new,
+                rd=report_data,
+            )
 
             # [CUSTOM-INCREMENTAL] 钉钉单独发送精简报告链接通知，不走全量长文拆分推送
             orig_dingtalk_url = cfg.get("DINGTALK_WEBHOOK_URL", "")
