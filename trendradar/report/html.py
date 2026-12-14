@@ -3973,8 +3973,37 @@ def render_html_content(
                         <div class="word-index"><!--EMAIL_STRIP_START--><span class="collapse-icon">{_UI_ICONS["chevron"]}</span><!--EMAIL_STRIP_END-->{i}/{total_count}</div>
                     </div>"""
 
+            # 按首次上榜时间（~ 前面的起始时间）正序排列
+            today_mm_dd = now.strftime("%m-%d")
+            curr_year = now.year
+
+            def _hotlist_first_time_key(item: Dict):
+                raw_t = (
+                    str(item.get("time_display") or item.get("first_time") or "")
+                    .replace("[", "")
+                    .replace("]", "")
+                    .strip()
+                )
+                first_part = raw_t.split("~", 1)[0].strip()
+                m_full = re.match(r"^(\d{2}-\d{2})\s+(\d{2})[-:](\d{2})", first_part)
+                if m_full:
+                    mm_dd = m_full.group(1)
+                    hh_mm = f"{m_full.group(2)}:{m_full.group(3)}"
+                else:
+                    m_hm = re.match(r"^(\d{2})[-:](\d{2})", first_part)
+                    mm_dd = today_mm_dd
+                    hh_mm = f"{m_hm.group(1)}:{m_hm.group(2)}" if m_hm else "99:99"
+                yr = (
+                    curr_year - 1
+                    if (today_mm_dd.startswith("01-") and mm_dd.startswith("12-"))
+                    else curr_year
+                )
+                return (f"{yr:04d}-{mm_dd} {hh_mm}", item.get("title", ""))
+
+            sorted_titles = sorted(stat["titles"], key=_hotlist_first_time_key)
+
             # 处理每个词组下的新闻标题，给每条新闻标上序号
-            for j, title_data in enumerate(stat["titles"], 1):
+            for j, title_data in enumerate(sorted_titles, 1):
                 is_new = title_data.get("is_new", False)
                 new_class = "new" if is_new else ""
 
