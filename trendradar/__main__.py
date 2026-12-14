@@ -310,6 +310,8 @@ class NewsAnalyzer:
         hotlist_groups: Optional[List[Dict]],
         rss_groups: Optional[List[Dict]],
         label: str = "主列表",
+        sync_target_rss: Optional[List[Dict]] = None,
+        skip_if_all_in_urls: Optional[set] = None,
     ) -> Tuple[Optional[List[Dict]], Optional[List[Dict]]]:
         """
         调用 AI 对同一标签内的候选标题做语义聚类去重（不修改数据库）：
@@ -335,6 +337,10 @@ class NewsAnalyzer:
                 titles = grp.get("titles", [])
                 if len(titles) < 2:
                     continue
+                # 若全天回溯区某标签下所有条目均已在“本时段新增”中完成过聚类，直接跳过二次请求
+                if sec_code == "R" and skip_if_all_in_urls is not None:
+                    if all((t.get("url") or t.get("title")) in skip_if_all_in_urls for t in titles):
+                        continue
                 prompt_lines.append(f"\n### [{sec_code}] {tag}")
                 for entry in titles:
                     id_to_ref[seq] = (sec_code, tag, entry)
@@ -469,17 +475,40 @@ class NewsAnalyzer:
                     )
 
             if merged_count > 0:
+                dropped_rss_keys = set()
                 for groups in (hotlist_groups, rss_groups):
                     if not groups:
                         continue
                     cleaned_groups = []
                     for grp in groups:
-                        new_titles = [t for t in grp.get("titles", []) if id(t) not in dropped_entries]
+                        new_titles = []
+                        for t in grp.get("titles", []):
+                            if id(t) in dropped_entries:
+                                if groups is rss_groups:
+                                    dropped_rss_keys.add((grp.get("word", ""), t.get("url") or t.get("title", "")))
+                            else:
+                                new_titles.append(t)
                         if new_titles:
                             grp["titles"] = new_titles
                             grp["count"] = len(new_titles)
                             cleaned_groups.append(grp)
                     groups[:] = cleaned_groups
+
+                # 同步从全天回溯区移除第一遍已合并的重复 RSS 条目
+                if sync_target_rss and dropped_rss_keys:
+                    synced_groups = []
+                    for grp in sync_target_rss:
+                        tag = grp.get("word", "")
+                        kept = [
+                            t for t in grp.get("titles", [])
+                            if (tag, t.get("url") or t.get("title", "")) not in dropped_rss_keys
+                        ]
+                        if kept:
+                            grp["titles"] = kept
+                            grp["count"] = len(kept)
+                            synced_groups.append(grp)
+                    sync_target_rss[:] = synced_groups
+
                 print(f"[去重] AI 同标签语义聚类 ({label})：合并 {merged_count} 条重复/刷屏快讯")
                 for log_line in merge_logs:
                     print(log_line)
@@ -1055,49 +1084,59 @@ class NewsAnalyzer:
                 )
 
             def translate_report_func(rd, _d=dispatcher, _r=display_regions, _tc=trans_config):
-                if not _tc.get("SCOPE", {}).get("HOTLIST", False):
-                    return rd
-                target_lang = _tc.get("LANGUAGE", "中文")
-                unique_foreign = []
-                seen_foreign = set()
-                for section_key in ("stats", "new_titles"):
-                    for grp in rd.get(section_key) or []:
-                        for entry in grp.get("titles") or []:
-                            orig = entry.get("title", "")
-                            if orig and orig not in seen_foreign and self._needs_zh_translation(orig, target_lang):
-                                seen_foreign.add(orig)
-                                unique_foreign.append(orig)
-                if not unique_foreign:
-                    print("[翻译] 热榜均为中文，跳过 AI 翻译以节省 Token")
-                else:
-                    print(f"[翻译] 热榜去重并跳过中文后：仅发送 {len(unique_foreign)} 条外文标题")
-                    fake_rd = {
-                        "stats": [{"word": "__foreign_hot__", "titles": [{"title": t} for t in unique_foreign]}],
-                        "new_titles": [],
-                    }
-                    translated_fake, _, _, _ = _d.translate_content(
-                        report_data=fake_rd, display_regions=_r,
-                        skip_rss=True, skip_standalone=True,
-                    )
-                    trans_map = {}
-                    fake_stats = translated_fake.get("stats") or []
-                    if fake_stats and len(fake_stats[0].get("titles") or []) == len(unique_foreign):
-                        for orig, item in zip(unique_foreign, fake_stats[0]["titles"]):
-                            new_t = item.get("title", "")
-                            if new_t and new_t != orig:
-                                trans_map[orig] = new_t
-                    if trans_map:
-                        for grp in stats or []:
+                if _tc.get("SCOPE", {}).get("HOTLIST", False):
+                    target_lang = _tc.get("LANGUAGE", "中文")
+                    unique_foreign = []
+                    seen_foreign = set()
+                    for section_key in ("stats", "new_titles"):
+                        for grp in rd.get(section_key) or []:
                             for entry in grp.get("titles") or []:
                                 orig = entry.get("title", "")
-                                if orig in trans_map:
-                                    entry["title"] = trans_map[orig]
-                        for section_key in ("stats", "new_titles"):
-                            for grp in rd.get(section_key) or []:
+                                if orig and orig not in seen_foreign and self._needs_zh_translation(orig, target_lang):
+                                    seen_foreign.add(orig)
+                                    unique_foreign.append(orig)
+                    if not unique_foreign:
+                        print("[翻译] 热榜均为中文，跳过 AI 翻译以节省 Token")
+                    else:
+                        print(f"[翻译] 热榜去重并跳过中文后：仅发送 {len(unique_foreign)} 条外文标题")
+                        fake_rd = {
+                            "stats": [{"word": "__foreign_hot__", "titles": [{"title": t} for t in unique_foreign]}],
+                            "new_titles": [],
+                        }
+                        translated_fake, _, _, _ = _d.translate_content(
+                            report_data=fake_rd, display_regions=_r,
+                            skip_rss=True, skip_standalone=True,
+                        )
+                        trans_map = {}
+                        fake_stats = translated_fake.get("stats") or []
+                        if fake_stats and len(fake_stats[0].get("titles") or []) == len(unique_foreign):
+                            for orig, item in zip(unique_foreign, fake_stats[0]["titles"]):
+                                new_t = item.get("title", "")
+                                if new_t and new_t != orig:
+                                    trans_map[orig] = new_t
+                        if trans_map:
+                            for grp in stats or []:
                                 for entry in grp.get("titles") or []:
                                     orig = entry.get("title", "")
                                     if orig in trans_map:
                                         entry["title"] = trans_map[orig]
+                            for section_key in ("stats", "new_titles"):
+                                for grp in rd.get(section_key) or []:
+                                    for entry in grp.get("titles") or []:
+                                        orig = entry.get("title", "")
+                                        if orig in trans_map:
+                                            entry["title"] = trans_map[orig]
+                self._postprocess_display_items(
+                    stats=stats,
+                    rss_items=rss_items,
+                    rss_new_items=rss_new_items,
+                    rd=rd,
+                )
+                return rd
+
+        # 无论是否开启翻译，均挂载后处理钩子以确保 generate_html 内部 prepare_report 之后仍按时间正序排列
+        if translate_report_func is None:
+            def translate_report_func(rd):
                 self._postprocess_display_items(
                     stats=stats,
                     rss_items=rss_items,
@@ -1111,11 +1150,22 @@ class NewsAnalyzer:
         if not is_silent_collect:
             if interval_active and rss_new_items is not None:
                 stats, rss_new_items = self._cluster_dedup_groups(
-                    stats, rss_new_items, label="热榜+本时段新增RSS"
+                    stats,
+                    rss_new_items,
+                    label="热榜+本时段新增RSS",
+                    sync_target_rss=rss_items,
                 )
                 if rss_items:
+                    new_rss_keys = {
+                        (t.get("url") or t.get("title"))
+                        for grp in (rss_new_items or [])
+                        for t in (grp.get("titles") or [])
+                    }
                     _, rss_items = self._cluster_dedup_groups(
-                        None, rss_items, label="全天RSS回溯区"
+                        None,
+                        rss_items,
+                        label="全天RSS回溯区",
+                        skip_if_all_in_urls=new_rss_keys,
                     )
             else:
                 stats, rss_items = self._cluster_dedup_groups(
@@ -1283,14 +1333,15 @@ class NewsAnalyzer:
             return td
 
         def _hotlist_sort_key(entry: Dict):
-            td = entry.get("time_display") or ""
-            m_full = re.match(r"^(\d{2}-\d{2})\s+(\d{2}:\d{2})", td)
+            raw_t = str(entry.get("time_display") or entry.get("first_time") or "").strip()
+            m_full = re.match(r"^(\d{2}-\d{2})\s+(\d{2})[-:](\d{2})", raw_t)
             if m_full:
-                mm_dd, hh_mm = m_full.group(1), m_full.group(2)
+                mm_dd = m_full.group(1)
+                hh_mm = f"{m_full.group(2)}:{m_full.group(3)}"
             else:
-                m_hm = re.match(r"^(\d{2}:\d{2})", td)
+                m_hm = re.match(r"^(\d{2})[-:](\d{2})", raw_t)
                 mm_dd = today_mm_dd
-                hh_mm = m_hm.group(1) if m_hm else "99:99"
+                hh_mm = f"{m_hm.group(1)}:{m_hm.group(2)}" if m_hm else "99:99"
             yr = curr_year - 1 if (today_mm_dd.startswith("01-") and mm_dd.startswith("12-")) else curr_year
             return (f"{yr:04d}-{mm_dd} {hh_mm}", entry.get("title", ""))
 
@@ -1329,19 +1380,35 @@ class NewsAnalyzer:
                     cleaned_new_groups.append(grp)
             rd["new_titles"] = cleaned_new_groups
 
-        # 3. RSS 按最先发布时间升序排列（最早发布排在最前面）
+        # 3. RSS 按最先发布时间升序排列（深入每个标签分组内部对 titles 排序）
         def _rss_sort_key(item) -> str:
             if isinstance(item, dict):
-                pub = item.get("published_at") or item.get("pub_date") or item.get("time") or ""
+                pub = (
+                    item.get("published_at")
+                    or item.get("pub_date")
+                    or item.get("time_display")
+                    or item.get("time")
+                    or ""
+                )
             else:
                 pub = getattr(item, "published_at", "") or getattr(item, "pub_date", "") or ""
             pub_str = str(pub).strip().replace("T", " ")
-            return pub_str if pub_str else "9999-99-99 99:99:99"
+            if not pub_str:
+                return "9999-99-99 99:99:99"
+            # 若仅有 MM-DD HH:MM（无年份），自动补全年份（处理跨年 12月 -> 1月）
+            m_short = re.match(r"^(\d{2}-\d{2})\s+(\d{2}:\d{2}(?::\d{2})?)", pub_str)
+            if m_short:
+                mm_dd, hms = m_short.group(1), m_short.group(2)
+                yr = curr_year - 1 if (today_mm_dd.startswith("01-") and mm_dd.startswith("12-")) else curr_year
+                return f"{yr:04d}-{mm_dd} {hms}"
+            return pub_str
 
-        if rss_items:
-            rss_items.sort(key=_rss_sort_key)
-        if rss_new_items:
-            rss_new_items.sort(key=_rss_sort_key)
+        for group_list in (rss_items, rss_new_items):
+            if not group_list:
+                continue
+            for grp in group_list:
+                if isinstance(grp, dict) and grp.get("titles"):
+                    grp["titles"].sort(key=_rss_sort_key)
 
     def _send_dingtalk_link_notice(
         self,
