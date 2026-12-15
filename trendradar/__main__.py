@@ -1285,42 +1285,108 @@ class NewsAnalyzer:
         today_mm_dd = today_dt.strftime("%m-%d")
         curr_year = today_dt.year
 
-        # 1. 查询前一日数据库，识别在昨日末次推送前已存在的跨日挂榜旧热榜
+        # 1. 收集本轮候选的热榜标题与 RSS URL，仅针对候选集合向昨日库做索引精确查询
+        candidate_hot_titles = set()
+        for grp_list in (stats, (rd.get("stats") if rd else None), (rd.get("new_titles") if rd else None)):
+            for grp in grp_list or []:
+                for entry in grp.get("titles") or []:
+                    t = entry.get("title")
+                    if t:
+                        candidate_hot_titles.add(t)
+
+        candidate_rss_urls = set()
+        for grp_list in (rss_items, rss_new_items):
+            for grp in grp_list or []:
+                for entry in grp.get("titles") or []:
+                    u = entry.get("url")
+                    if u:
+                        candidate_rss_urls.add(u)
+
         carried_over_titles = set()
+        carried_over_rss_urls = set()
         prev_dt = today_dt - timedelta(days=1)
         prev_date_str = prev_dt.strftime("%Y-%m-%d")
-        prev_db = Path("output/news") / f"{prev_date_str}.db"
-        if prev_db.exists():
-            try:
-                conn = sqlite3.connect(str(prev_db))
-                cur = conn.cursor()
-                # 获取昨日最后一次推送时间（HH:MM:SS），无记录时按 18:00:00 兜底
-                last_push_hms = "18:00:00"
+        prev_news_db = Path("output/news") / f"{prev_date_str}.db"
+        prev_rss_db = Path("output/rss") / f"{prev_date_str}.db"
+
+        if (candidate_hot_titles and prev_news_db.exists()) or (candidate_rss_urls and prev_rss_db.exists()):
+            # 动态获取昨日末次出报截止时间（优先昨日推送记录 -> 次选游标文件 -> 兜底 20:00:00）
+            last_push_hms = ""
+            if prev_news_db.exists():
                 try:
-                    cur.execute(
-                        "SELECT MAX(executed_at) FROM schedule_records WHERE action = 'push'"
-                    )
+                    conn = sqlite3.connect(str(prev_news_db))
+                    cur = conn.cursor()
+                    cur.execute("SELECT MAX(executed_at) FROM schedule_records WHERE action = 'push'")
                     row = cur.fetchone()
                     if row and row[0]:
                         ts_part = str(row[0]).strip().split()[-1]
                         if len(ts_part) >= 5:
                             last_push_hms = ts_part if len(ts_part) >= 8 else f"{ts_part}:00"
+                    conn.close()
                 except Exception:
                     pass
 
-                cur.execute("SELECT title, first_crawl_time FROM news_items")
-                for title, first_ct in cur.fetchall():
-                    if not title:
-                        continue
-                    ct_str = str(first_ct or "").strip()
-                    ct_hms = ct_str.split()[-1].replace("-", ":") if ct_str else "00:00:00"
-                    if len(ct_hms) == 5:
-                        ct_hms += ":00"
-                    if ct_hms <= last_push_hms:
-                        carried_over_titles.add(title)
-                conn.close()
-            except Exception:
-                pass
+            if not last_push_hms:
+                try:
+                    cursor_file = Path("output") / ".last_report_cursor.json"
+                    if cursor_file.exists():
+                        cdata = json.loads(cursor_file.read_text(encoding="utf-8"))
+                        lrt = str(cdata.get("last_report_time") or "").strip()
+                        if lrt.startswith(prev_date_str) and " " in lrt:
+                            ts_part = lrt.split()[-1]
+                            last_push_hms = ts_part if len(ts_part) >= 8 else f"{ts_part}:00"
+                except Exception:
+                    pass
+
+            if not last_push_hms:
+                last_push_hms = "20:00:00"
+
+            def _is_before_cutoff(first_ct) -> bool:
+                ct_str = str(first_ct or "").strip()
+                ct_hms = ct_str.split()[-1].replace("-", ":") if ct_str else "00:00:00"
+                if len(ct_hms) == 5:
+                    ct_hms += ":00"
+                return ct_hms <= last_push_hms
+
+            # 1a. 精确批量查询昨日热榜旧闻
+            if candidate_hot_titles and prev_news_db.exists():
+                try:
+                    conn = sqlite3.connect(str(prev_news_db))
+                    cur = conn.cursor()
+                    q_list = list(candidate_hot_titles)
+                    for i in range(0, len(q_list), 500):
+                        chunk = q_list[i : i + 500]
+                        placeholders = ",".join(["?"] * len(chunk))
+                        cur.execute(
+                            f"SELECT title, first_crawl_time FROM news_items WHERE title IN ({placeholders})",
+                            chunk,
+                        )
+                        for title, first_ct in cur.fetchall():
+                            if title and _is_before_cutoff(first_ct):
+                                carried_over_titles.add(title)
+                    conn.close()
+                except Exception:
+                    pass
+
+            # 1b. 精确批量查询昨日 RSS 旧闻（走 url 唯一索引）
+            if candidate_rss_urls and prev_rss_db.exists():
+                try:
+                    conn = sqlite3.connect(str(prev_rss_db))
+                    cur = conn.cursor()
+                    u_list = list(candidate_rss_urls)
+                    for i in range(0, len(u_list), 500):
+                        chunk = u_list[i : i + 500]
+                        placeholders = ",".join(["?"] * len(chunk))
+                        cur.execute(
+                            f"SELECT url, first_crawl_time FROM rss_items WHERE url IN ({placeholders})",
+                            chunk,
+                        )
+                        for url, first_ct in cur.fetchall():
+                            if url and _is_before_cutoff(first_ct):
+                                carried_over_rss_urls.add(url)
+                    conn.close()
+                except Exception:
+                    pass
 
         def _fix_time_colon(td: str) -> str:
             if not td:
@@ -1408,6 +1474,10 @@ class NewsAnalyzer:
                 continue
             for grp in group_list:
                 if isinstance(grp, dict) and grp.get("titles"):
+                    for entry in grp["titles"]:
+                        if isinstance(entry, dict) and entry.get("url") in carried_over_rss_urls:
+                            entry["is_new"] = False
+                    grp["titles"].sort(key=_rss_sort_key)
                     grp["titles"].sort(key=_rss_sort_key)
 
     def _send_dingtalk_link_notice(
