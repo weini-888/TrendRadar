@@ -993,9 +993,10 @@ class AIFilterPipeline:
                 seen_items[tag_name] = {}
 
             title = r["title"]
-            if title in seen_items[tag_name]:
-                # [CUSTOM-INCREMENTAL] 跨日/跨平台合并同一标题时，严格按时间先后维护首尾时间与排名序列
-                existing = seen_items[tag_name][title]
+            dedup_key = (r.get("source_type", "hotlist"), r.get("source_id", ""), title)
+            if dedup_key in seen_items[tag_name]:
+                # [CUSTOM-INCREMENTAL] 仅对同源同平台跨日记录合并，严格按时间先后维护首尾时间与排名序列
+                existing = seen_items[tag_name][dedup_key]
                 old_first, new_first = existing.get("first_time", ""), r.get("first_time", "")
                 old_last, new_last = existing.get("last_time", ""), r.get("last_time", "")
                 new_ranks = [rk for rk in r.get("ranks", []) if rk not in existing["ranks"]]
@@ -1033,7 +1034,7 @@ class AIFilterPipeline:
                 "source_type": r.get("source_type", "hotlist"),
                 "is_interval_new": bool(r.get("is_interval_new", False)),
             }
-            seen_items[tag_name][title] = entry
+            seen_items[tag_name][dedup_key] = entry
             tag_groups[tag_name]["items"].append(entry)
             tag_groups[tag_name]["count"] += 1
 
