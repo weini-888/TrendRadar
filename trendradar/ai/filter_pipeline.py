@@ -964,6 +964,17 @@ class AIFilterPipeline:
         # [CUSTOM-INCREMENTAL] 使用字典按标题去重并支持跨日合并排名轨迹与 is_interval_new 标记
         seen_items: Dict[str, Dict[str, Dict]] = {}
 
+        def _norm_cmp_time(t_val: str) -> str:
+            s = str(t_val or "").strip()
+            if not s:
+                return ""
+            if len(s) == 5 and s[2] in ("-", ":"):
+                return f"99-99 {s.replace('-', ':')}"
+            if " " in s:
+                d_part, h_part = s.split(" ", 1)
+                return f"{d_part} {h_part.replace('-', ':')}"
+            return s.replace("-", ":")
+
         for r in raw_results:
             tag_name = r["tag"]
             if tag_name not in tag_groups:
@@ -983,13 +994,23 @@ class AIFilterPipeline:
 
             title = r["title"]
             if title in seen_items[tag_name]:
-                # [CUSTOM-INCREMENTAL] 跨日合并同一标题的排名轨迹、出现次数、最高分与新增标记
+                # [CUSTOM-INCREMENTAL] 跨日/跨平台合并同一标题时，严格按时间先后维护首尾时间与排名序列
                 existing = seen_items[tag_name][title]
-                if r.get("last_time"):
-                    existing["last_time"] = r["last_time"]
-                for rk in r.get("ranks", []):
-                    if rk not in existing["ranks"]:
-                        existing["ranks"].append(rk)
+                old_first, new_first = existing.get("first_time", ""), r.get("first_time", "")
+                old_last, new_last = existing.get("last_time", ""), r.get("last_time", "")
+                new_ranks = [rk for rk in r.get("ranks", []) if rk not in existing["ranks"]]
+
+                if new_first and (not old_first or _norm_cmp_time(new_first) < _norm_cmp_time(old_first)):
+                    existing["first_time"] = new_first
+                    if new_ranks:
+                        existing["ranks"] = new_ranks + existing["ranks"]
+                else:
+                    if new_ranks:
+                        existing["ranks"].extend(new_ranks)
+
+                if new_last and (not old_last or _norm_cmp_time(new_last) > _norm_cmp_time(old_last)):
+                    existing["last_time"] = new_last
+
                 existing["count"] = existing.get("count", 1) + r.get("count", 1)
                 if r.get("relevance_score", 0) > existing.get("relevance_score", 0):
                     existing["relevance_score"] = r["relevance_score"]
