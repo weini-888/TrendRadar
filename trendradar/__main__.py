@@ -457,8 +457,8 @@ class NewsAnalyzer:
                             if s_clean not in src_earliest or m_time < src_earliest[s_clean]:
                                 src_earliest[s_clean] = m_time
 
-                    if m_entry.get("is_new"):
-                        k_entry["is_new"] = True
+                    # if m_entry.get("is_new"):
+                    #    k_entry["is_new"] = True
 
                     merged_items_desc.append(f"[{m_src}] {m_entry.get('title', '')}")
                     dropped_entries.add(id(m_entry))
@@ -1233,8 +1233,24 @@ class NewsAnalyzer:
             html_ai = ai_result if display_regions.get("AI_ANALYSIS", True) else None
             html_search = search_items if display_regions.get("WEB_SEARCH", True) else None
             html_search_new = search_new_items if (display_regions.get("WEB_SEARCH", True) and display_regions.get("NEW_ITEMS", True)) else None
-            html_new_titles = new_titles if display_regions.get("NEW_ITEMS", True) else None
-            html_rss_new = rss_new_items if display_regions.get("NEW_ITEMS", True) else None
+            # 统计主列表中实际带有 NEW 标签的条目数，使顶部「新增热点」与页面实际徽标一致
+            actual_hot_new = {
+                "__display__": {
+                    entry["title"]: {}
+                    for grp in (stats or [])
+                    for entry in (grp.get("titles") or [])
+                    if entry.get("is_new")
+                }
+            }
+            actual_rss_new = [
+                {
+                    "word": grp.get("word", ""),
+                    "titles": [t for t in (grp.get("titles") or []) if t.get("is_new")],
+                }
+                for grp in (rss_items or [])
+            ]
+            html_new_titles = actual_hot_new if actual_hot_new["__display__"] else None
+            html_rss_new = [g for g in actual_rss_new if g["titles"]] or None
             html_file = self.ctx.generate_html(
                 stats,
                 total_titles,
@@ -1477,7 +1493,6 @@ class NewsAnalyzer:
                     for entry in grp["titles"]:
                         if isinstance(entry, dict) and entry.get("url") in carried_over_rss_urls:
                             entry["is_new"] = False
-                    grp["titles"].sort(key=_rss_sort_key)
                     grp["titles"].sort(key=_rss_sort_key)
 
     def _send_dingtalk_link_notice(
