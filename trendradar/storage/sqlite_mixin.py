@@ -886,7 +886,7 @@ class SQLiteStorageMixin:
                                     title = ?,
                                     url = CASE WHEN ? != '' THEN ? ELSE url END,
                                     guid = CASE WHEN ? != '' THEN ? ELSE guid END,
-                                    published_at = ?,
+                                    published_at = CASE WHEN published_at IS NULL OR published_at = '' THEN ? ELSE published_at END,
                                     summary = ?,
                                     author = ?,
                                     last_crawl_time = ?,
